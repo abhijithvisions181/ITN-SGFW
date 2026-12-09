@@ -1,0 +1,53 @@
+# ITN SecureGate OS — Debian Package & Systemd Service Recovery Specification
+# Package: itn-securegate-core (amd64)
+
+Package: itn-securegate-core
+Version: 1.0.0
+Section: net
+Priority: required
+Architecture: amd64
+Maintainer: INTERTECHNEEDS <engineering@intertechneeds.local>
+Depends: nftables, conntrack, iproute2, suricata, frr, strongswan, openvpn, unbound, kea-dhcp4-server, clamav, keepalived, openssl
+Description: ITN SecureGate OS Core Firewall Daemon, Management API, and Service Watchdogs
+ Installs securegate-configd, management plane API, and systemd recovery units.
+
+--- /etc/systemd/system/securegate-api.service ---
+[Unit]
+Description=ITN SecureGate OS Management Plane API (Port 4444)
+After=network-online.target securegate-configd.service
+Wants=network-online.target
+Requires=securegate-configd.service
+
+[Service]
+Type=simple
+User=securegate-api
+Group=securegate-api
+WorkingDirectory=/opt/securegate/management
+ExecStart=/usr/bin/node /opt/securegate/management/server.ts
+Environment=NODE_ENV=production
+Restart=always
+RestartSec=3
+StartLimitIntervalSec=60
+StartLimitBurst=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/securegate /var/log/securegate
+
+[Install]
+WantedBy=multi-user.target
+
+--- /etc/systemd/system/securegate-watchdog.service ---
+[Unit]
+Description=ITN SecureGate OS Core Engine Watchdog & Fail-Safe Monitor
+After=securegate-configd.service nftables.service suricata.service
+
+[Service]
+Type=simple
+ExecStart=/opt/securegate/bin/securegate-watchdog --interval 10s
+Restart=always
+RestartSec=5
+OnFailure=securegate-failclosed-alert.service
+
+[Install]
+WantedBy=multi-user.target

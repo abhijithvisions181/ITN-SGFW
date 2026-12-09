@@ -1,0 +1,6 @@
+{
+  "name": "ITN SecureGate OS",
+  "description": "Next-Generation Firewall Operating System & Enterprise Administration Portal by INTERTECHNEEDS",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
