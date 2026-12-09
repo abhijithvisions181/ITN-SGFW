@@ -255,6 +255,12 @@ function createInitialState(): SecureGateState {
     firewallRules: baseState.firewallRules,
     natRules: baseState.natRules,
     qosPolicies: baseState.qosPolicies,
+    networkObjects: baseState.networkObjects,
+    serviceObjects: baseState.serviceObjects,
+    ips: baseState.ips,
+    webFilterPolicies: baseState.webFilterPolicies,
+    tlsInspection: baseState.tlsInspection,
+    appControlRules: baseState.appControlRules,
   });
 
   const digest = crypto.createHash('sha256').update(rendered).digest('hex');
@@ -276,6 +282,7 @@ function createInitialState(): SecureGateState {
 
 interface PersistedEnvelope {
   adminCredentialHash: string | null;
+  userCredentialHashes?: Record<string, string>;
   state: SecureGateState;
   snapshots: Record<string, string>; // revisionId -> JSON serialized SecureGateState
 }
@@ -291,6 +298,12 @@ export class ConfigStore {
       try {
         const raw = fs.readFileSync(STATE_FILE, 'utf8');
         this.envelope = JSON.parse(raw) as PersistedEnvelope;
+        if (!this.envelope.userCredentialHashes) {
+          this.envelope.userCredentialHashes = {};
+        }
+        if (this.envelope.adminCredentialHash && !this.envelope.userCredentialHashes['superadmin']) {
+          this.envelope.userCredentialHashes['superadmin'] = this.envelope.adminCredentialHash;
+        }
         if (!this.envelope.state.aiSettings) {
           this.envelope.state.aiSettings = { preferredProvider: 'AUTO' };
         }
@@ -305,6 +318,7 @@ export class ConfigStore {
     const initial = createInitialState();
     this.envelope = {
       adminCredentialHash: null,
+      userCredentialHashes: {},
       state: initial,
       snapshots: {
         'rev-1': JSON.stringify(initial),
@@ -323,17 +337,65 @@ export class ConfigStore {
     return this.envelope.state;
   }
 
+  getSanitizedStateForClient(): SecureGateState {
+    const s = this.envelope.state;
+    const envSuperPass = Boolean(process.env.SECUREGATE_ADMIN_PASSCODE?.trim());
+    return {
+      ...s,
+      users: s.users.map((u) => ({
+        ...u,
+        passwordConfigured: Boolean(
+          this.getUserCredentialHash(u.username) || (u.username === 'superadmin' && envSuperPass),
+        ),
+      })),
+    };
+  }
+
   hasClaimedAdminPassword(): boolean {
-    return Boolean(this.envelope.adminCredentialHash);
+    return Boolean(this.getUserCredentialHash('superadmin') || this.envelope.adminCredentialHash);
   }
 
   getAdminCredentialHash(): string | null {
-    return this.envelope.adminCredentialHash;
+    return this.getUserCredentialHash('superadmin') || this.envelope.adminCredentialHash;
   }
 
   setAdminCredentialHash(hash: string): void {
     this.envelope.adminCredentialHash = hash;
+    this.setUserCredentialHash('superadmin', hash);
+  }
+
+  getUserCredentialHash(username: string): string | null {
+    const clean = username.trim().toLowerCase();
+    return this.envelope.userCredentialHashes?.[clean] ?? (clean === 'superadmin' ? this.envelope.adminCredentialHash : null);
+  }
+
+  setUserCredentialHash(username: string, hash: string): void {
+    const clean = username.trim().toLowerCase();
+    if (!this.envelope.userCredentialHashes) {
+      this.envelope.userCredentialHashes = {};
+    }
+    this.envelope.userCredentialHashes[clean] = hash;
+    if (clean === 'superadmin') {
+      this.envelope.adminCredentialHash = hash;
+    }
     this.persistAtomic();
+  }
+
+  deleteUserCredentialHash(username: string): void {
+    const clean = username.trim().toLowerCase();
+    if (this.envelope.userCredentialHashes && clean in this.envelope.userCredentialHashes) {
+      delete this.envelope.userCredentialHashes[clean];
+      this.persistAtomic();
+    }
+  }
+
+  recordUserLogin(username: string): void {
+    const clean = username.trim().toLowerCase();
+    const target = this.envelope.state.users.find((u) => u.username.toLowerCase() === clean);
+    if (target) {
+      target.lastLoginAt = new Date().toISOString();
+      this.persistAtomic();
+    }
   }
 
   compileCurrentNftables(): string {
@@ -349,6 +411,10 @@ export class ConfigStore {
       qosPolicies: s.qosPolicies,
       networkObjects: s.networkObjects,
       serviceObjects: s.serviceObjects,
+      ips: s.ips,
+      webFilterPolicies: s.webFilterPolicies,
+      tlsInspection: s.tlsInspection,
+      appControlRules: s.appControlRules,
     });
   }
 
@@ -381,6 +447,10 @@ export class ConfigStore {
         qosPolicies: draft.qosPolicies,
         networkObjects: draft.networkObjects,
         serviceObjects: draft.serviceObjects,
+        ips: draft.ips,
+        webFilterPolicies: draft.webFilterPolicies,
+        tlsInspection: draft.tlsInspection,
+        appControlRules: draft.appControlRules,
       });
 
       const digest = crypto.createHash('sha256').update(rendered).digest('hex');
@@ -562,6 +632,12 @@ export class ConfigStore {
       firewallRules: restoredState.firewallRules,
       natRules: restoredState.natRules || [],
       qosPolicies: restoredState.qosPolicies || [],
+      networkObjects: restoredState.networkObjects || [],
+      serviceObjects: restoredState.serviceObjects || [],
+      ips: restoredState.ips,
+      webFilterPolicies: restoredState.webFilterPolicies || [],
+      tlsInspection: restoredState.tlsInspection,
+      appControlRules: restoredState.appControlRules || [],
     });
 
     const now = new Date().toISOString();

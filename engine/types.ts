@@ -16,6 +16,7 @@ export interface UserAccount {
   role: AdminRole;
   mfaEnabled: boolean;
   isActive: boolean;
+  passwordConfigured?: boolean;
   lastLoginAt: string | null;
   createdAt: string;
 }

@@ -1,16 +1,20 @@
 // ITN SecureGate OS — Deterministic nftables & tc Compiler + Validator
-// Supports IPv4/IPv6, Network/Service Object resolution, Zone binding, Flowtable offload,
-// DNAT/SNAT/Masquerade/1:1/NAT Loopback, and tc HTB QoS plans.
+// Supports IPv4/IPv6, Network/Service Object resolution, Zone binding, Fail-closed Suricata NFQUEUE,
+// Squid Transparent HTTP/HTTPS NAT redirection, L7 DPI fwmark shaping, DNAT/SNAT/Masquerade, and tc HTB QoS.
 // Never uses shell interpolation.
 
 import type {
+  AppControlRule,
   FirewallRule,
+  IpsState,
   NatRule,
   NetworkInterface,
   NetworkObject,
   QosPolicy,
   SecurityZone,
   ServiceObject,
+  TlsInspectionPolicy,
+  WebFilterPolicy,
 } from '../types.ts';
 
 const IPV4_CIDR_RE = /^(?:\d{1,3}\.){3}\d{1,3}(?:\/\d{1,2})?$/;
@@ -157,6 +161,10 @@ export function compileNftablesRuleset(params: {
   qosPolicies: QosPolicy[];
   networkObjects?: NetworkObject[];
   serviceObjects?: ServiceObject[];
+  ips?: IpsState;
+  webFilterPolicies?: WebFilterPolicy[];
+  tlsInspection?: TlsInspectionPolicy;
+  appControlRules?: AppControlRule[];
 }): string {
   const {
     hostname,
@@ -169,17 +177,25 @@ export function compileNftablesRuleset(params: {
     qosPolicies,
     networkObjects = [],
     serviceObjects = [],
+    ips,
+    webFilterPolicies = [],
+    tlsInspection,
+    appControlRules = [],
   } = params;
+
+  const inlineIpsActive = Boolean(ips && ips.mode === 'INLINE_IPS' && ips.autoBlockEnabled);
+  // Flowtable hardware offload bypasses Netfilter NFQUEUE; strictly disable it whenever inline IPS or L7 throttling is active
+  const hasAppThrottle = appControlRules.some((a) => a.enabled && a.action === 'THROTTLE');
+  const allowFlowtable = flowtableAcceleration && !inlineIpsActive && !hasAppThrottle;
 
   const lines: string[] = [
     '#!/usr/sbin/nft -f',
     `# ITN SecureGate OS — Compiled nftables configuration for ${hostname}`,
-    '# Generated transactionally by securegate-configd. Do not hand-edit.',
+    `# IPS Inspection: ${inlineIpsActive ? 'INLINE_NFQUEUE_FAIL_CLOSED (q0-3, no bypass)' : 'PASSIVE_IDS'} | Flowtable Fastpath: ${allowFlowtable ? 'ENABLED' : 'DISABLED_FOR_INSPECTION'}`,
     'flush ruleset',
     '',
   ];
 
-  // Emit named object defines for readability and traceability
   if (networkObjects.length > 0) {
     lines.push('# Network Object Definitions');
     for (const obj of networkObjects) {
@@ -194,13 +210,16 @@ export function compileNftablesRuleset(params: {
   lines.push('table inet securegate {');
 
   const activeIfaces = interfaces.filter((i) => i.adminUp).map((i) => `"${i.linuxName}"`);
-  if (flowtableAcceleration && activeIfaces.length > 0) {
+  if (allowFlowtable && activeIfaces.length > 0) {
     lines.push('  flowtable fastpath {');
     lines.push('    hook ingress priority 0;');
     lines.push(`    devices = { ${activeIfaces.join(', ')} };`);
     lines.push('  }');
     lines.push('');
   }
+
+  const webFilterEnabled = webFilterPolicies.some((p) => p.enabled);
+  const tlsEnabled = Boolean(tlsInspection?.enabled);
 
   lines.push('  chain input {');
   lines.push('    type filter hook input priority 0; policy drop;');
@@ -221,6 +240,16 @@ export function compileNftablesRuleset(params: {
     if (zone.allowPing) {
       lines.push(`    ${ifExpr} icmp type echo-request limit rate 10/second accept comment "Zone ${zone.name} Ping"`);
     }
+    if (zone.type === 'LAN') {
+      lines.push(`    ${ifExpr} meta l4proto { tcp, udp } th dport 53 counter accept comment "Zone ${zone.name} Unbound DNS"`);
+      lines.push(`    ${ifExpr} udp dport 67 counter accept comment "Zone ${zone.name} Kea DHCP"`);
+      if (webFilterEnabled) {
+        lines.push(`    ${ifExpr} tcp dport 3128 counter accept comment "Zone ${zone.name} Transparent HTTP Proxy"`);
+      }
+      if (tlsEnabled) {
+        lines.push(`    ${ifExpr} tcp dport 3129 counter accept comment "Zone ${zone.name} Transparent HTTPS TLS-Bump Proxy"`);
+      }
+    }
   }
   lines.push('    counter log prefix "SG_INPUT_DROP: " drop');
   lines.push('  }');
@@ -228,7 +257,7 @@ export function compileNftablesRuleset(params: {
 
   lines.push('  chain forward {');
   lines.push('    type filter hook forward priority 0; policy drop;');
-  if (flowtableAcceleration && activeIfaces.length > 0) {
+  if (allowFlowtable && activeIfaces.length > 0) {
     lines.push('    ip protocol { tcp, udp } flow add @fastpath');
   }
   lines.push('    ct state invalid counter drop');
@@ -269,16 +298,48 @@ export function compileNftablesRuleset(params: {
   lines.push('  }');
   lines.push('');
 
+  // Suricata Inline IPS NFQUEUE Inspection Hook (priority 1, executes on every packet permitted by chain forward; fail-closed)
+  if (inlineIpsActive) {
+    lines.push('  chain forward_ips {');
+    lines.push('    type filter hook forward priority 1; policy drop;');
+    lines.push('    # Every forwarded flow (new + established) passes through Suricata NFQUEUE queues 0-3.');
+    lines.push('    # Deliberately omits "bypass" so if Suricata stops, Netfilter drops packets (fail-closed).');
+    lines.push('    counter queue num 0-3 fanout comment "Suricata Inline IPS Fail-Closed Inspection"');
+    lines.push('  }');
+    lines.push('');
+  }
+
+  // QoS / L7 Throttling Packet Mark Restoration Hook (priority 2, propagates Suricata/policy ct mark -> skb mark for tc fw filter)
+  lines.push('  chain postrouting_qos_mark {');
+  lines.push('    type filter hook postrouting priority 2; policy accept;');
+  lines.push('    ct mark != 0 meta mark set ct mark comment "Propagate DPI / IPS ct mark to tc HTB fw filter"');
+  lines.push('  }');
+  lines.push('');
+
   lines.push('  chain output {');
   lines.push('    type filter hook output priority 0; policy accept;');
   lines.push('  }');
   lines.push('}');
   lines.push('');
 
-  // NAT Table
+  // NAT Table (DNAT/SNAT/Masquerade + Transparent Web/TLS Proxy Redirection)
   lines.push('table ip securegate_nat {');
   lines.push('  chain prerouting {');
   lines.push('    type nat hook prerouting priority dstnat; policy accept;');
+
+  const lanIfs = interfaces.filter((i) => i.zoneId === 'z-lan' && i.adminUp).map((i) => `"${i.linuxName}"`);
+  if ((webFilterEnabled || tlsEnabled) && lanIfs.length > 0) {
+    const lanExpr = lanIfs.length === 1 ? `iifname ${lanIfs[0]}` : `iifname { ${lanIfs.join(', ')} }`;
+    lines.push('    # Transparent Proxy Redirection to Squid (Web Filter + ICAP ClamAV + TLS Bump)');
+    lines.push(`    ${lanExpr} fib daddr type local return comment "Do not proxy traffic destined to firewall itself"`);
+    if (webFilterEnabled) {
+      lines.push(`    ${lanExpr} tcp dport 80 counter redirect to :3128 comment "Transparent HTTP Redirect -> Squid :3128"`);
+    }
+    if (tlsEnabled) {
+      lines.push(`    ${lanExpr} tcp dport 443 counter redirect to :3129 comment "Transparent HTTPS Redirect -> Squid SSL-Bump :3129"`);
+    }
+  }
+
   const sortedNat = [...natRules].sort((a, b) => a.priority - b.priority);
   for (const nat of sortedNat) {
     if (!nat.enabled) continue;
@@ -313,7 +374,6 @@ export function compileNftablesRuleset(params: {
         lines.push(`    ${clauses.join(' ')} counter snat to ${nat.translatedSrc} comment "${nat.name.replace(/"/g, '')}"`.replace(/\s+/g, ' ').trim());
       }
     }
-    // Hairpin / NAT Loopback reflection rule for internal clients hitting WAN VIP
     if (nat.natLoopback && nat.translatedDst) {
       const svc = serviceToNftMatch(nat.origService, serviceObjects);
       lines.push(

@@ -4,6 +4,7 @@
 import 'dotenv/config';
 import fs from 'node:fs';
 import http from 'node:http';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import express from 'express';
@@ -13,12 +14,14 @@ import {
   clearFailedLogins,
   hashPasswordScrypt,
   issueBearerToken,
+  isRequestOverTls,
   isSetupRequired,
   recordFailedLogin,
   requireAuth,
   requirePermission,
+  requireSecureTransport,
   revokeBearerToken,
-  verifyAdminPasscode,
+  verifyUserCredentials,
 } from './management/authentication/auth.ts';
 import { configStore } from './management/configd/store.ts';
 import {
@@ -39,6 +42,10 @@ import {
 } from './services/enterprise_services.ts';
 import { evaluateReleaseReadiness, generateReleaseManifest } from './services/release_readiness.ts';
 import { evaluateSecurityPolicy, type SecurityEvaluationInput } from './security/security_engine.ts';
+import { inspectFlowMetadataAndPayload, type DpiFlowInput } from './security/app_dpi.ts';
+import { getCategoryDbMetadata, updateCategoryDatabaseFeed } from './security/web_categorizer.ts';
+import { checkClamavDaemonHealth, scanBufferWithClamd } from './security/clamav_scanner.ts';
+import { probeWanGatewaysLive } from './management/configd/multiwan_prober.ts';
 import { traceFirewallPacket, type PacketTraceInput } from './engine/firewall/packet_tracer.ts';
 import { compileIproute2Script } from './engine/routing/iproute2_compiler.ts';
 import {
@@ -54,19 +61,29 @@ import {
 } from './management/configd/linux_telemetry.ts';
 import type { AdminRole, AiProviderPreference, FirewallRule, NatRule } from './engine/types.ts';
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT || 3000);
+const HTTPS_PORT = Number(process.env.SECUREGATE_HTTPS_PORT || 4444);
+const TLS_CERT_PATH = process.env.SECUREGATE_TLS_CERT || '/etc/securegate/certs/mgmt.crt';
+const TLS_KEY_PATH = process.env.SECUREGATE_TLS_KEY || '/etc/securegate/certs/mgmt.key';
+const CERTS_PRESENT = fs.existsSync(TLS_CERT_PATH) && fs.existsSync(TLS_KEY_PATH);
+const HTTPS_ACTIVE = CERTS_PRESENT && (process.env.NODE_ENV === 'production' || process.env.SECUREGATE_ENABLE_HTTPS === '1');
+
 const app = express();
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '1mb' }));
 
-// Reject cross-origin mutations if Origin doesn't match Host on authenticated endpoints
+// Security headers & HTTPS/HSTS enforcement on management API
 app.use('/api/v1', (req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
   res.setHeader('Cache-Control', 'no-store');
+  if (isRequestOverTls(req)) {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
   next();
 });
+app.use('/api/v1', requireSecureTransport(HTTPS_ACTIVE));
 
 // ---------------------------------------------------------------------------
 // 1. AUTHENTICATION & FIRST-RUN BOOTSTRAP ROUTES
@@ -76,6 +93,8 @@ app.get('/api/v1/auth/status', (_req, res) => {
   res.json({
     requiresSetup: isSetupRequired(),
     envOverrideActive: Boolean(process.env.SECUREGATE_ADMIN_PASSCODE?.trim()),
+    httpsActive: HTTPS_ACTIVE,
+    managementPort: configStore.getState().appliance.managementPort,
     product: 'ITN SecureGate OS 1.0',
     vendor: 'INTERTECHNEEDS',
   });
@@ -129,60 +148,56 @@ app.post('/api/v1/auth/login', (req, res) => {
     res.status(412).json({ error: 'First-run administrator setup is required before signing in.' });
     return;
   }
-  const { username, password, roleOverride } = req.body as {
+  const { username, password } = req.body as {
     username?: string;
     password?: string;
-    roleOverride?: AdminRole;
   };
-  if (!password || !verifyAdminPasscode(password)) {
+  if (!username || typeof username !== 'string' || !password || typeof password !== 'string') {
+    res.status(400).json({ error: 'Username and password are required.' });
+    return;
+  }
+
+  const authResult = verifyUserCredentials(username, password);
+  if (!authResult.ok) {
     recordFailedLogin(clientIp);
     configStore.recordAuditOnly({
-      actor: username || 'unknown',
+      actor: username.trim().slice(0, 64) || 'unknown',
       role: 'Unknown',
       sourceIp: clientIp,
       category: 'AUTH',
       action: 'LOGIN_FAILED',
       target: 'console',
       outcome: 'DENIED',
-      details: 'Invalid administrator passcode attempt',
+      details: authResult.reason,
     });
-    res.status(401).json({ error: 'Invalid credentials.' });
+    res.status(401).json({ error: authResult.reason });
     return;
   }
 
   clearFailedLogins(clientIp);
-  const state = configStore.getState();
-  const matchedUser = state.users.find((u) => u.username === (username || 'superadmin')) ?? state.users[0];
-  const validRoles: AdminRole[] = [
-    'Super Administrator',
-    'Administrator',
-    'Network Administrator',
-    'Security Administrator',
-    'Read-only Auditor',
-  ];
-  const effectiveRole: AdminRole =
-    roleOverride && validRoles.includes(roleOverride) ? roleOverride : matchedUser.role;
+  const matchedUser = authResult.user;
+  configStore.recordUserLogin(matchedUser.username);
 
   const token = issueBearerToken({
     username: matchedUser.username,
     displayName: matchedUser.displayName,
-    role: effectiveRole,
+    role: matchedUser.role,
   });
 
   configStore.recordAuditOnly({
     actor: matchedUser.username,
-    role: effectiveRole,
+    role: matchedUser.role,
     sourceIp: clientIp,
     category: 'AUTH',
     action: 'LOGIN_SUCCESS',
     target: 'console',
     outcome: 'SUCCESS',
-    details: `Authenticated session started with role ${effectiveRole}`,
+    details: `Authenticated ${matchedUser.username} with server-assigned role ${matchedUser.role}`,
   });
 
   res.json({
     token,
-    user: { username: matchedUser.username, displayName: matchedUser.displayName, role: effectiveRole },
+    user: { username: matchedUser.username, displayName: matchedUser.displayName, role: matchedUser.role },
   });
 });
 
@@ -201,7 +216,7 @@ app.get('/api/v1/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {
 // ---------------------------------------------------------------------------
 
 app.get('/api/v1/system/overview', requireAuth, requirePermission('READ_ALL'), (_req, res) => {
-  const state = configStore.getState();
+  const state = configStore.getSanitizedStateForClient();
   const totalMem = os.totalmem();
   const freeMem = os.freemem();
   const usedMemPct = Math.round(((totalMem - freeMem) / totalMem) * 100);
@@ -294,9 +309,13 @@ app.post('/api/v1/system/apply-os', requireAuth, requirePermission('WRITE_SYSTEM
     category: 'SYSTEM',
     action: 'APPLY_OS_DAEMONS',
     target: syncStatus.mode,
-    outcome: syncStatus.success ? 'SUCCESS' : 'DENIED',
+    outcome: syncStatus.success ? 'SUCCESS' : syncStatus.rolledBack ? 'ROLLED_BACK' : 'DENIED',
     details: syncStatus.message,
   });
+  if (!syncStatus.success) {
+    res.status(500).json({ error: syncStatus.message, syncStatus, state: configStore.getState() });
+    return;
+  }
   res.json({ syncStatus, state: configStore.getState() });
 });
 
@@ -999,6 +1018,51 @@ app.post('/api/v1/network/dhcp', requireAuth, requirePermission('WRITE_NETWORK')
   res.status(201).json(result);
 });
 
+app.patch('/api/v1/network/dhcp/:id', requireAuth, requirePermission('WRITE_NETWORK'), (req: AuthenticatedRequest, res) => {
+  const { id } = req.params;
+  const existing = configStore.getState().dhcpScopes.find((s) => s.id === id);
+  if (!existing) {
+    res.status(404).json({ error: 'DHCP scope not found.' });
+    return;
+  }
+  const result = configStore.commitMutation(
+    req.session!.username,
+    req.session!.role,
+    req.ip || 'unknown',
+    'DHCP',
+    'TOGGLE_DHCP_SCOPE',
+    existing.name,
+    `${existing.enabled ? 'Disabled' : 'Enabled'} Kea DHCPv4 scope "${existing.name}"`,
+    (draft) => {
+      const target = draft.dhcpScopes.find((s) => s.id === id);
+      if (target) target.enabled = !target.enabled;
+    },
+  );
+  res.json(result);
+});
+
+app.delete('/api/v1/network/dhcp/:id', requireAuth, requirePermission('WRITE_NETWORK'), (req: AuthenticatedRequest, res) => {
+  const { id } = req.params;
+  const existing = configStore.getState().dhcpScopes.find((s) => s.id === id);
+  if (!existing) {
+    res.status(404).json({ error: 'DHCP scope not found.' });
+    return;
+  }
+  const result = configStore.commitMutation(
+    req.session!.username,
+    req.session!.role,
+    req.ip || 'unknown',
+    'DHCP',
+    'DELETE_DHCP_SCOPE',
+    existing.name,
+    `Deleted Kea DHCPv4 scope "${existing.name}"`,
+    (draft) => {
+      draft.dhcpScopes = draft.dhcpScopes.filter((s) => s.id !== id);
+    },
+  );
+  res.json(result);
+});
+
 // ---------------------------------------------------------------------------
 // 5. NETWORK, ROUTING, DHCP, DNS, SECURITY, VPN, QOS, HA MUTATIONS
 // ---------------------------------------------------------------------------
@@ -1172,6 +1236,32 @@ app.patch('/api/v1/network/interfaces/:id', requireAuth, requirePermission('WRIT
   res.json(result);
 });
 
+app.delete('/api/v1/network/interfaces/:id', requireAuth, requirePermission('WRITE_NETWORK'), (req: AuthenticatedRequest, res) => {
+  const { id } = req.params;
+  const existing = configStore.getState().interfaces.find((i) => i.id === id);
+  if (!existing) {
+    res.status(404).json({ error: 'Network interface not found.' });
+    return;
+  }
+  if (existing.nicType === 'ETHERNET') {
+    res.status(400).json({ error: 'Physical Ethernet NICs cannot be deleted; toggle Admin State instead.' });
+    return;
+  }
+  const result = configStore.commitMutation(
+    req.session!.username,
+    req.session!.role,
+    req.ip || 'unknown',
+    'NETWORK',
+    'DELETE_VIRTUAL_INTERFACE',
+    existing.linuxName,
+    `Deleted ${existing.nicType} interface ${existing.linuxName}`,
+    (draft) => {
+      draft.interfaces = draft.interfaces.filter((i) => i.id !== id);
+    },
+  );
+  res.json(result);
+});
+
 app.patch('/api/v1/network/multiwan/:id', requireAuth, requirePermission('WRITE_NETWORK'), (req: AuthenticatedRequest, res) => {
   const { id } = req.params;
   const { role, weight, healthState, probeTarget } = req.body as {
@@ -1207,6 +1297,37 @@ app.patch('/api/v1/network/multiwan/:id', requireAuth, requirePermission('WRITE_
     },
   );
   res.json(result);
+});
+
+app.post('/api/v1/network/multiwan/probe', requireAuth, requirePermission('WRITE_NETWORK'), async (req: AuthenticatedRequest, res) => {
+  const state = configStore.getState();
+  const probes = await probeWanGatewaysLive(state.wanGateways);
+  const liveExecuted = probes.some((p) => p.liveExecuted);
+
+  if (liveExecuted) {
+    const result = configStore.commitMutation(
+      req.session!.username,
+      req.session!.role,
+      req.ip || 'unknown',
+      'MULTI_WAN',
+      'LIVE_ICMP_PROBE',
+      'wanGateways',
+      `Probed ${probes.length} Multi-WAN gateways via live ICMP`,
+      (draft) => {
+        for (const p of probes) {
+          const gw = draft.wanGateways.find((g) => g.id === p.id);
+          if (gw) {
+            gw.healthState = p.healthState;
+            gw.latencyMs = p.latencyMs;
+            gw.packetLossPct = p.packetLossPct;
+          }
+        }
+      },
+    );
+    res.json({ liveExecuted, probes, state: result.state });
+    return;
+  }
+  res.json({ liveExecuted: false, probes, state });
 });
 
 app.post('/api/v1/network/objects', requireAuth, requirePermission('WRITE_NETWORK'), (req: AuthenticatedRequest, res) => {
@@ -1323,33 +1444,39 @@ app.patch('/api/v1/network/dns', requireAuth, requirePermission('WRITE_NETWORK')
 });
 
 app.post('/api/v1/users', requireAuth, requirePermission('MANAGE_USERS'), (req: AuthenticatedRequest, res) => {
-  const { username, displayName, email, role, mfaEnabled } = req.body as {
+  const { username, displayName, email, role, password, mfaEnabled } = req.body as {
     username?: string;
     displayName?: string;
     email?: string;
     role?: AdminRole;
+    password?: string;
     mfaEnabled?: boolean;
   };
   if (!username || !/^[a-zA-Z0-9._-]{3,32}$/.test(username) || !email || !role) {
     res.status(400).json({ error: 'Valid username, email, and role are required.' });
     return;
   }
+  if (!password || typeof password !== 'string' || password.length < 10) {
+    res.status(400).json({ error: 'Each administrator account requires an independent password (min 10 characters).' });
+    return;
+  }
+  const cleanUser = username.trim().toLowerCase();
   const result = configStore.commitMutation(
     req.session!.username,
     req.session!.role,
     req.ip || 'unknown',
     'RBAC',
     'CREATE_ADMIN_USER',
-    username,
-    `Provisioned ${role} account "${username}"`,
+    cleanUser,
+    `Provisioned ${role} account "${cleanUser}"`,
     (draft) => {
-      if (draft.users.some((u) => u.username === username)) {
-        throw new Error(`Username ${username} already exists.`);
+      if (draft.users.some((u) => u.username.toLowerCase() === cleanUser)) {
+        throw new Error(`Username ${cleanUser} already exists.`);
       }
       draft.users.push({
         id: `u-${Date.now()}`,
-        username,
-        displayName: (displayName || username).trim(),
+        username: cleanUser,
+        displayName: (displayName || cleanUser).trim(),
         email: email.trim(),
         role,
         mfaEnabled: Boolean(mfaEnabled),
@@ -1359,7 +1486,34 @@ app.post('/api/v1/users', requireAuth, requirePermission('MANAGE_USERS'), (req: 
       });
     },
   );
-  res.status(201).json(result);
+  configStore.setUserCredentialHash(cleanUser, hashPasswordScrypt(password));
+  res.status(201).json({ ...result, state: configStore.getSanitizedStateForClient() });
+});
+
+app.post('/api/v1/users/:id/password', requireAuth, requirePermission('MANAGE_USERS'), (req: AuthenticatedRequest, res) => {
+  const { id } = req.params;
+  const { password } = req.body as { password?: string };
+  if (!password || typeof password !== 'string' || password.length < 10) {
+    res.status(400).json({ error: 'Password must be at least 10 characters.' });
+    return;
+  }
+  const targetUser = configStore.getState().users.find((u) => u.id === id);
+  if (!targetUser) {
+    res.status(404).json({ error: 'User account not found.' });
+    return;
+  }
+  configStore.setUserCredentialHash(targetUser.username, hashPasswordScrypt(password));
+  configStore.recordAuditOnly({
+    actor: req.session!.username,
+    role: req.session!.role,
+    sourceIp: req.ip || 'unknown',
+    category: 'RBAC',
+    action: 'SET_USER_PASSWORD',
+    target: targetUser.username,
+    outcome: 'SUCCESS',
+    details: `Provisioned independent scrypt credential hash for "${targetUser.username}"`,
+  });
+  res.json({ ok: true, state: configStore.getSanitizedStateForClient() });
 });
 
 app.get('/api/v1/rbac/matrix', requireAuth, requirePermission('READ_ALL'), (_req, res) => {
@@ -1381,7 +1535,7 @@ app.patch('/api/v1/users/:id/mfa', requireAuth, requirePermission('MANAGE_USERS'
       if (target) target.mfaEnabled = !target.mfaEnabled;
     },
   );
-  res.json(result);
+  res.json({ ...result, state: configStore.getSanitizedStateForClient() });
 });
 
 app.patch('/api/v1/users/:id', requireAuth, requirePermission('MANAGE_USERS'), (req: AuthenticatedRequest, res) => {
@@ -1434,7 +1588,7 @@ app.patch('/api/v1/users/:id', requireAuth, requirePermission('MANAGE_USERS'), (
       if (mfaEnabled !== undefined) target.mfaEnabled = Boolean(mfaEnabled);
     },
   );
-  res.json(result);
+  res.json({ ...result, state: configStore.getSanitizedStateForClient() });
 });
 
 app.delete('/api/v1/users/:id', requireAuth, requirePermission('MANAGE_USERS'), (req: AuthenticatedRequest, res) => {
@@ -1466,7 +1620,8 @@ app.delete('/api/v1/users/:id', requireAuth, requirePermission('MANAGE_USERS'), 
       draft.users = draft.users.filter((u) => u.id !== id);
     },
   );
-  res.json(result);
+  configStore.deleteUserCredentialHash(targetUser.username);
+  res.json({ ...result, state: configStore.getSanitizedStateForClient() });
 });
 
 app.patch('/api/v1/security/ips/mode', requireAuth, requirePermission('WRITE_SECURITY'), (req: AuthenticatedRequest, res) => {
@@ -1880,6 +2035,66 @@ app.patch('/api/v1/security/app-control/:id', requireAuth, requirePermission('WR
     },
   );
   res.json(result);
+});
+
+app.post('/api/v1/security/web-filter/update-db', requireAuth, requirePermission('WRITE_SECURITY'), (req: AuthenticatedRequest, res) => {
+  const meta = updateCategoryDatabaseFeed();
+  const result = configStore.commitMutation(
+    req.session!.username,
+    req.session!.role,
+    req.ip || 'unknown',
+    'WEB_FILTER',
+    'UPDATE_CATEGORY_DB',
+    meta.version,
+    `Updated Web Category & Reputation DB to ${meta.version} (${meta.totalEntries} indicators)`,
+    () => {},
+  );
+  res.json({ metadata: meta, state: result.state });
+});
+
+app.get('/api/v1/security/web-filter/db-status', requireAuth, requirePermission('READ_ALL'), (_req, res) => {
+  res.json({ metadata: getCategoryDbMetadata() });
+});
+
+app.post('/api/v1/security/app-control/inspect', requireAuth, requirePermission('READ_ALL'), (req: AuthenticatedRequest, res) => {
+  const body = req.body as Partial<DpiFlowInput>;
+  const input: DpiFlowInput = {
+    protocol: body.protocol === 'UDP' ? 'UDP' : 'TCP',
+    dstPort: Number(body.dstPort || 443),
+    payloadHex: typeof body.payloadHex === 'string' ? body.payloadHex : undefined,
+    payloadAscii: typeof body.payloadAscii === 'string' ? body.payloadAscii : undefined,
+    tlsSni: typeof body.tlsSni === 'string' ? body.tlsSni : undefined,
+    tlsAlpn: typeof body.tlsAlpn === 'string' ? body.tlsAlpn : undefined,
+    ja3Hash: typeof body.ja3Hash === 'string' ? body.ja3Hash : undefined,
+  };
+  const classification = inspectFlowMetadataAndPayload(input, configStore.getState());
+  res.json({ classification });
+});
+
+app.get('/api/v1/security/antivirus/status', requireAuth, requirePermission('READ_ALL'), async (_req, res) => {
+  const health = await checkClamavDaemonHealth();
+  res.json({ health });
+});
+
+app.post('/api/v1/security/antivirus/scan-sample', requireAuth, requirePermission('WRITE_SECURITY'), async (req: AuthenticatedRequest, res) => {
+  const { sampleType } = req.body as { sampleType?: 'clean' | 'eicar' };
+  // Standard EICAR antivirus test string (non-malicious industry test signature)
+  const payload =
+    sampleType === 'eicar'
+      ? Buffer.from('X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*', 'ascii')
+      : Buffer.from('ITN-SecureGate-OS-Clean-Stream-Verification-Payload', 'ascii');
+  const scanResult = await scanBufferWithClamd(payload);
+  configStore.recordAuditOnly({
+    actor: req.session!.username,
+    role: req.session!.role,
+    sourceIp: req.ip || 'unknown',
+    category: 'ANTIVIRUS',
+    action: 'CLAMD_INSTREAM_CHECK',
+    target: sampleType === 'eicar' ? 'eicar-test-stream' : 'clean-test-stream',
+    outcome: scanResult.executed ? 'SUCCESS' : 'DENIED',
+    details: scanResult.detail,
+  });
+  res.json({ scanResult });
 });
 
 app.post('/api/v1/security/evaluate', requireAuth, requirePermission('READ_ALL'), (req: AuthenticatedRequest, res) => {
@@ -2515,7 +2730,16 @@ app.post('/api/v1/ai/proposals/:id/reject', requireAuth, requirePermission('APPR
 // ---------------------------------------------------------------------------
 
 async function startServer() {
-  const httpServer = http.createServer(app);
+  const httpServer = http.createServer((req, res) => {
+    // In production appliance HTTPS mode, never serve API or web UI over unencrypted HTTP; redirect GETs to :4444
+    if (HTTPS_ACTIVE && process.env.NODE_ENV === 'production') {
+      const host = (req.headers.host || 'localhost').split(':')[0];
+      res.writeHead(301, { Location: `https://${host}:${HTTPS_PORT}${req.url || '/'}` });
+      res.end();
+      return;
+    }
+    app(req, res);
+  });
 
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
@@ -2558,9 +2782,32 @@ async function startServer() {
     void syncStateToLinuxAppliance(configStore.getState(), 'system-boot');
   }
 
-  httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`ITN SecureGate OS Management Console listening on http://0.0.0.0:${PORT}`);
-  });
+  if (HTTPS_ACTIVE) {
+    const httpsServer = https.createServer(
+      {
+        key: fs.readFileSync(TLS_KEY_PATH),
+        cert: fs.readFileSync(TLS_CERT_PATH),
+        minVersion: 'TLSv1.2',
+      },
+      app,
+    );
+    httpsServer.listen(HTTPS_PORT, '0.0.0.0', () => {
+      console.log(`ITN SecureGate OS Management Console listening on https://0.0.0.0:${HTTPS_PORT}`);
+    });
+    if (process.env.NODE_ENV === 'production') {
+      httpServer.listen(PORT, '0.0.0.0', () => {
+        console.log(`ITN SecureGate OS HTTP->HTTPS redirect active on http://0.0.0.0:${PORT} -> :${HTTPS_PORT}`);
+      });
+    } else {
+      httpServer.listen(PORT, '0.0.0.0', () => {
+        console.log(`ITN SecureGate OS Dev Server listening on http://0.0.0.0:${PORT} (HTTPS also active on :${HTTPS_PORT})`);
+      });
+    }
+  } else {
+    httpServer.listen(PORT, '0.0.0.0', () => {
+      console.log(`ITN SecureGate OS Management Console listening on http://0.0.0.0:${PORT}`);
+    });
+  }
 }
 
 startServer();

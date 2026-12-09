@@ -751,15 +751,27 @@ export function NetworkVpnView({ mode, state, onStateUpdated }: NetworkVpnViewPr
                         <div className="text-slate-200">{iface.ipv4Cidr}</div>
                         <div className="text-slate-500">{iface.linkSpeedMbps}M · MTU {iface.mtu}</div>
                       </td>
-                      <td className="py-3 px-4 text-right">
-                        <button
-                          disabled={busy}
-                          onClick={() => runAction(() => api.updateInterface(iface.id, { adminUp: !iface.adminUp }), `${iface.linuxName} set ${!iface.adminUp ? 'UP' : 'DOWN'}`)}
-                          className="px-2.5 py-1 bg-[#070B14] border border-slate-700 hover:border-slate-500 rounded font-mono text-xs inline-flex items-center gap-1"
-                        >
-                          <Power className="w-3 h-3" />
-                          <span className={iface.adminUp ? 'text-emerald-400' : 'text-red-400'}>{iface.adminUp ? 'UP' : 'DOWN'}</span>
-                        </button>
+                      <td className="py-3 px-4 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            disabled={busy}
+                            onClick={() => runAction(() => api.updateInterface(iface.id, { adminUp: !iface.adminUp }), `${iface.linuxName} set ${!iface.adminUp ? 'UP' : 'DOWN'}`)}
+                            className="px-2.5 py-1 bg-[#070B14] border border-slate-700 hover:border-slate-500 rounded font-mono text-xs inline-flex items-center gap-1"
+                          >
+                            <Power className="w-3 h-3" />
+                            <span className={iface.adminUp ? 'text-emerald-400' : 'text-red-400'}>{iface.adminUp ? 'UP' : 'DOWN'}</span>
+                          </button>
+                          {iface.nicType !== 'ETHERNET' && (
+                            <button
+                              disabled={busy}
+                              onClick={() => runAction(() => api.deleteInterface(iface.id), `Deleted virtual interface ${iface.linuxName}`)}
+                              aria-label={`Delete interface ${iface.linuxName}`}
+                              className="p-1.5 text-slate-500 hover:text-red-400"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -787,7 +799,7 @@ export function NetworkVpnView({ mode, state, onStateUpdated }: NetworkVpnViewPr
                   <tr>
                     <th className="py-2.5 pr-4 font-medium">Zone</th>
                     <th className="py-2.5 pr-4 font-medium">Type & Description</th>
-                    <th className="py-2.5 pr-4 font-medium">HTTPS Admin (8443)</th>
+                    <th className="py-2.5 pr-4 font-medium">HTTPS Admin ({state.appliance.managementPort})</th>
                     <th className="py-2.5 pr-4 font-medium">SSH CLI (22)</th>
                     <th className="py-2.5 font-medium">ICMP Ping</th>
                   </tr>
@@ -992,7 +1004,28 @@ export function NetworkVpnView({ mode, state, onStateUpdated }: NetworkVpnViewPr
             </div>
 
             <div className="pt-4 border-t border-slate-800">
-              <h3 className="text-sm font-semibold text-white mb-3">Multi-WAN Load Balancing & Failover Controls</h3>
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                <h3 className="text-sm font-semibold text-white">Multi-WAN Load Balancing &amp; Failover Controls</h3>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() =>
+                    runAction(async () => {
+                      const res = await api.probeMultiWan();
+                      setFeedback({
+                        type: 'ok',
+                        msg: res.liveExecuted
+                          ? `Completed live ICMP probe across ${res.probes.length} gateways.`
+                          : 'Container sandbox: probe requires bare-metal Debian host; existing gateway states preserved.',
+                      });
+                    }, 'Multi-WAN gateway probe finished')
+                  }
+                  className="px-3 py-1.5 bg-[#070B14] border border-slate-700 hover:border-blue-500 text-xs text-slate-200 rounded inline-flex items-center gap-1.5"
+                >
+                  <RefreshCw className="w-3 h-3 text-blue-400" />
+                  <span>Probe Gateways (ICMP)</span>
+                </button>
+              </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 {state.wanGateways.map((gw) => (
                   <div key={gw.id} className="p-3.5 bg-[#070B14] border border-slate-800 rounded-md text-xs space-y-2.5">
@@ -1057,10 +1090,27 @@ export function NetworkVpnView({ mode, state, onStateUpdated }: NetworkVpnViewPr
             </form>
             <div className="space-y-3">
               {state.dhcpScopes.map((d) => (
-                <div key={d.id} className="p-3.5 bg-[#070B14] border border-slate-800 rounded-md text-xs">
-                  <div className="flex items-center justify-between">
+                <div key={d.id} className={`p-3.5 bg-[#070B14] border border-slate-800 rounded-md text-xs ${!d.enabled ? 'opacity-55' : ''}`}>
+                  <div className="flex items-center justify-between gap-2">
                     <span className="font-medium text-white">{d.name} ({d.interfaceName})</span>
-                    <span className="font-mono text-emerald-400">{d.activeLeases} active leases</span>
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono text-emerald-400">{d.activeLeases} leases</span>
+                      <button
+                        disabled={busy}
+                        onClick={() => runAction(() => api.toggleDhcpScope(d.id), `${d.enabled ? 'Disabled' : 'Enabled'} DHCP scope ${d.name}`)}
+                        className="px-2 py-0.5 bg-slate-800 hover:bg-slate-700 rounded font-mono text-[11px] text-slate-200"
+                      >
+                        {d.enabled ? 'ENABLED' : 'DISABLED'}
+                      </button>
+                      <button
+                        disabled={busy}
+                        onClick={() => runAction(() => api.deleteDhcpScope(d.id), `Deleted DHCP scope ${d.name}`)}
+                        aria-label={`Delete scope ${d.name}`}
+                        className="p-1 text-slate-500 hover:text-red-400"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </div>
                   <div className="font-mono text-slate-400 mt-1">
                     Pool: {d.rangeStart} – {d.rangeEnd} · GW {d.gateway} · DNS {d.dnsServers}

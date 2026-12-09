@@ -102,7 +102,9 @@ export function AiDiagnosticsSystemView({ mode, overview, onStateUpdated }: AiDi
   // RBAC Users
   const [newUsername, setNewUsername] = useState('');
   const [newEmail, setNewEmail] = useState('');
+  const [newUserPassword, setNewUserPassword] = useState('');
   const [newRole, setNewRole] = useState<AdminRole>('Security Administrator');
+  const [passwordDrafts, setPasswordDrafts] = useState<Record<string, string>>({});
   const [rbacMatrix, setRbacMatrix] = useState<Array<{ role: AdminRole; scope: string; permissions: string[] }>>([]);
 
   // Backup / Restore
@@ -324,11 +326,18 @@ export function AiDiagnosticsSystemView({ mode, overview, onStateUpdated }: AiDi
     e.preventDefault();
     await runSysAction(
       async () => {
-        await api.createUser({ username: newUsername, email: newEmail, role: newRole, mfaEnabled: true });
+        await api.createUser({
+          username: newUsername,
+          email: newEmail,
+          role: newRole,
+          password: newUserPassword,
+          mfaEnabled: true,
+        });
         setNewUsername('');
         setNewEmail('');
+        setNewUserPassword('');
       },
-      `Provisioned ${newRole} account.`,
+      `Provisioned ${newRole} account with independent scrypt credentials.`,
     );
   };
 
@@ -832,10 +841,14 @@ export function AiDiagnosticsSystemView({ mode, overview, onStateUpdated }: AiDi
     { key: 'keaDhcp4Conf', label: '/etc/kea/kea-dhcp4.conf' },
     { key: 'unboundConf', label: '/etc/unbound/unbound.conf' },
     { key: 'suricataYaml', label: '/etc/suricata/suricata.yaml' },
+    { key: 'suricataDefaults', label: '/etc/default/suricata' },
     { key: 'suricataCustomRules', label: 'securegate-custom.rules' },
     { key: 'clamavConf', label: '/etc/clamav/clamd.conf' },
+    { key: 'cicapConf', label: '/etc/c-icap/c-icap.conf' },
+    { key: 'squidClamavConf', label: '/etc/c-icap/squidclamav.conf' },
     { key: 'tlsInspectionConf', label: 'tls-inspection.conf' },
     { key: 'squidTlsAppConf', label: '/etc/squid/conf.d/securegate-tls-app.conf' },
+    { key: 'interfacesCfg', label: '/etc/network/interfaces.d/securegate-ifaces.conf' },
     { key: 'swanctlConf', label: '/etc/swanctl/swanctl.conf' },
     { key: 'openVpnConf', label: 'openvpn-server.conf' },
     { key: 'wireguardConf', label: '/etc/wireguard/wg0.conf' },
@@ -1012,9 +1025,10 @@ export function AiDiagnosticsSystemView({ mode, overview, onStateUpdated }: AiDi
               <Users className="w-4 h-4 text-blue-400" />
               <span>Administrators & Role Assignments</span>
             </div>
-            <form onSubmit={handleCreateUser} className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+            <form onSubmit={handleCreateUser} className="grid grid-cols-1 sm:grid-cols-5 gap-2">
               <input type="text" required value={newUsername} onChange={(e) => setNewUsername(e.target.value)} placeholder="username" className="px-2.5 py-1.5 bg-[#070B14] border border-slate-700 rounded text-xs text-white" />
               <input type="email" required value={newEmail} onChange={(e) => setNewEmail(e.target.value)} placeholder="email" className="px-2.5 py-1.5 bg-[#070B14] border border-slate-700 rounded text-xs text-white" />
+              <input type="password" required minLength={10} value={newUserPassword} onChange={(e) => setNewUserPassword(e.target.value)} placeholder="password (min 10 chars)" className="px-2.5 py-1.5 bg-[#070B14] border border-slate-700 rounded text-xs text-white" />
               <select value={newRole} onChange={(e) => setNewRole(e.target.value as AdminRole)} className="px-2 py-1.5 bg-[#070B14] border border-slate-700 rounded text-xs text-white">
                 {ROLES.map((r) => <option key={r} value={r}>{r}</option>)}
               </select>
@@ -1027,6 +1041,7 @@ export function AiDiagnosticsSystemView({ mode, overview, onStateUpdated }: AiDi
                   <tr>
                     <th className="py-2 pr-4 font-medium">Account</th>
                     <th className="py-2 pr-4 font-medium">RBAC Role</th>
+                    <th className="py-2 pr-4 font-medium">Credentials</th>
                     <th className="py-2 pr-4 font-medium">Status</th>
                     <th className="py-2 pr-4 font-medium">MFA</th>
                     <th className="py-2 font-medium text-right">Remove</th>
@@ -1049,6 +1064,34 @@ export function AiDiagnosticsSystemView({ mode, overview, onStateUpdated }: AiDi
                         >
                           {ROLES.map((r) => <option key={r} value={r}>{r}</option>)}
                         </select>
+                      </td>
+                      <td className="py-3 pr-4">
+                        <div className="flex items-center gap-1.5">
+                          <span className={`font-mono text-[11px] ${u.passwordConfigured ? 'text-emerald-400' : 'text-amber-400'}`}>
+                            {u.passwordConfigured ? 'HASH SET' : 'UNSET'}
+                          </span>
+                          <input
+                            type="password"
+                            minLength={10}
+                            value={passwordDrafts[u.id] || ''}
+                            onChange={(e) => setPasswordDrafts((prev) => ({ ...prev, [u.id]: e.target.value }))}
+                            placeholder="new pass (10+)"
+                            className="w-28 px-2 py-1 bg-[#070B14] border border-slate-700 rounded text-[11px] text-white"
+                          />
+                          <button
+                            type="button"
+                            disabled={sysBusy || (passwordDrafts[u.id] || '').length < 10}
+                            onClick={() =>
+                              runSysAction(async () => {
+                                await api.setUserPassword(u.id, passwordDrafts[u.id]);
+                                setPasswordDrafts((prev) => ({ ...prev, [u.id]: '' }));
+                              }, `Updated independent password hash for ${u.username}`)
+                            }
+                            className="px-2 py-1 bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-white text-[11px] rounded whitespace-nowrap"
+                          >
+                            Set
+                          </button>
+                        </div>
                       </td>
                       <td className="py-3 pr-4">
                         <button
@@ -1293,7 +1336,21 @@ export function AiDiagnosticsSystemView({ mode, overview, onStateUpdated }: AiDi
                 <span className="text-slate-600">·</span>
                 <span className="text-slate-300">Rev #{overview.applianceSync.revisionNumber}</span>
                 <span className="text-slate-600">·</span>
-                <span className="text-slate-400">{overview.applianceSync.appliedTargets.length} targets</span>
+                <span className="text-slate-400">{overview.applianceSync.appliedTargets.length} applied</span>
+                {(overview.applianceSync.failedTargets?.length ?? 0) > 0 && (
+                  <>
+                    <span className="text-slate-600">·</span>
+                    <span className="text-red-400">
+                      Failed: {overview.applianceSync.failedTargets?.join(', ')}
+                    </span>
+                  </>
+                )}
+                {overview.applianceSync.rolledBack && (
+                  <>
+                    <span className="text-slate-600">·</span>
+                    <span className="text-amber-400">ROLLED BACK</span>
+                  </>
+                )}
               </div>
               <div className="text-slate-400 truncate max-w-xl">{overview.applianceSync.message}</div>
             </div>

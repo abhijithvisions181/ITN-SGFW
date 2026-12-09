@@ -10,25 +10,14 @@ import path from 'node:path';
 import type { SecureGateState } from '../../engine/types.ts';
 import { compileNftablesRuleset } from '../../engine/firewall/nftables_compiler.ts';
 import { compileIproute2Script } from '../../engine/routing/iproute2_compiler.ts';
+import { getAppThrottleMarkPlans } from '../../security/app_dpi.ts';
 import { compileAllServiceConfigs } from '../../services/config_compilers.ts';
 
 export interface ApplianceApplyBundle {
   revision_id: string;
   actor: string;
   nft_script: string;
-  configs: {
-    frr: string;
-    kea_dhcp4: string;
-    unbound: string;
-    suricata_yaml: string;
-    suricata_rules: string;
-    clamav: string;
-    squid_tls_app: string;
-    swanctl: string;
-    openvpn: string;
-    wireguard: string;
-    keepalived: string;
-  };
+  configs: Record<string, string>;
   vlans: Array<{
     parent_interface: string;
     vlan_id: number;
@@ -47,7 +36,11 @@ export interface ApplianceApplyBundle {
     guaranteed_mbps: number;
     ceiling_mbps: number;
     priority_class: number;
+    fwmark?: number;
   }>;
+  ha_enabled: boolean;
+  openvpn_enabled: boolean;
+  wireguard_enabled: boolean;
   iproute2Script: string;
 }
 
@@ -58,6 +51,8 @@ export interface ApplianceSyncStatus {
   nftSha256: string;
   syncedAt: string;
   appliedTargets: string[];
+  failedTargets?: string[];
+  rolledBack?: boolean;
   warnings: string[];
   message: string;
 }
@@ -71,6 +66,8 @@ let lastSyncStatus: ApplianceSyncStatus = {
   nftSha256: '',
   syncedAt: new Date().toISOString(),
   appliedTargets: [],
+  failedTargets: [],
+  rolledBack: false,
   warnings: [],
   message: 'Initial compiled firewall state ready.',
 };
@@ -91,6 +88,10 @@ export function buildApplianceApplyBundle(state: SecureGateState, actor = 'syste
     qosPolicies: state.qosPolicies,
     networkObjects: state.networkObjects,
     serviceObjects: state.serviceObjects,
+    ips: state.ips,
+    webFilterPolicies: state.webFilterPolicies,
+    tlsInspection: state.tlsInspection,
+    appControlRules: state.appControlRules,
   });
   const compiled = compileAllServiceConfigs(state);
   const iproute2Script = compileIproute2Script(state);
@@ -114,35 +115,55 @@ export function buildApplianceApplyBundle(state: SecureGateState, actor = 'syste
       metric: r.metric,
     }));
 
-  const qos = state.qosPolicies
+  const baseQos = state.qosPolicies
     .filter((q) => q.enabled)
     .map((q) => ({
       interface_name: q.interfaceName,
       guaranteed_mbps: q.guaranteedMbps,
       ceiling_mbps: q.ceilingMbps,
       priority_class: q.priorityClass,
+      fwmark: 0,
     }));
+
+  const appThrottleQos = getAppThrottleMarkPlans(state).map((p) => ({
+    interface_name: p.interfaceName,
+    guaranteed_mbps: Math.max(1, Math.min(p.bandwidthLimitMbps, 5)),
+    ceiling_mbps: p.bandwidthLimitMbps,
+    priority_class: 4,
+    fwmark: p.fwmark,
+  }));
+
+  const configs: Record<string, string> = {
+    frr: compiled.frrConf,
+    kea_dhcp4: compiled.keaDhcp4Conf,
+    unbound: compiled.unboundConf,
+    suricata_yaml: compiled.suricataYaml,
+    suricata_defaults: compiled.suricataDefaults,
+    suricata_rules: compiled.suricataCustomRules,
+    clamav: compiled.clamavConf,
+    cicap: compiled.cicapConf,
+    squidclamav: compiled.squidClamavConf,
+    squid_tls_app: compiled.squidTlsAppConf,
+    swanctl: compiled.swanctlConf,
+    openvpn: compiled.openVpnConf,
+    wireguard: compiled.wireguardConf,
+    keepalived: compiled.keepalivedConf,
+    interfaces_cfg: compiled.interfacesCfg,
+    ...compiled.rpzZones,
+    ...compiled.webCategoryFiles,
+  };
 
   return {
     revision_id: `rev-${state.appliance.activeRevisionNumber}`,
     actor,
     nft_script: nftScript,
-    configs: {
-      frr: compiled.frrConf,
-      kea_dhcp4: compiled.keaDhcp4Conf,
-      unbound: compiled.unboundConf,
-      suricata_yaml: compiled.suricataYaml,
-      suricata_rules: compiled.suricataCustomRules,
-      clamav: compiled.clamavConf,
-      squid_tls_app: compiled.squidTlsAppConf,
-      swanctl: compiled.swanctlConf,
-      openvpn: compiled.openVpnConf,
-      wireguard: compiled.wireguardConf,
-      keepalived: compiled.keepalivedConf,
-    },
+    configs,
     vlans,
     routes,
-    qos,
+    qos: [...baseQos, ...appThrottleQos],
+    ha_enabled: state.ha.mode === 'ACTIVE_PASSIVE',
+    openvpn_enabled: state.openVpn.enabled,
+    wireguard_enabled: state.openVpn.wireguardPreviewReady,
     iproute2Script,
   };
 }
@@ -161,7 +182,9 @@ function writeFileConfinedAtomic(baseDir: string, relPath: string, content: stri
 
 function postUnixSocket(sockPath: string, apiPath: string, bodyJson: string): Promise<{
   success: boolean;
+  rolled_back?: boolean;
   applied_services?: string[];
+  failed_targets?: string[];
   warnings?: string[];
   message?: string;
 }> {
@@ -175,7 +198,7 @@ function postUnixSocket(sockPath: string, apiPath: string, bodyJson: string): Pr
           'Content-Type': 'application/json',
           'Content-Length': Buffer.byteLength(bodyJson),
         },
-        timeout: 10000,
+        timeout: 15000,
       },
       (res) => {
         const chunks: Buffer[] = [];
@@ -185,7 +208,9 @@ function postUnixSocket(sockPath: string, apiPath: string, bodyJson: string): Pr
           try {
             const parsed = JSON.parse(text) as {
               success: boolean;
+              rolled_back?: boolean;
               applied_services?: string[];
+              failed_targets?: string[];
               warnings?: string[];
               message?: string;
             };
@@ -223,6 +248,9 @@ export async function syncStateToLinuxAppliance(
         vlans: bundle.vlans,
         routes: bundle.routes,
         qos: bundle.qos,
+        ha_enabled: bundle.ha_enabled,
+        openvpn_enabled: bundle.openvpn_enabled,
+        wireguard_enabled: bundle.wireguard_enabled,
       });
       const resp = await postUnixSocket(sockPath, '/v1/apply-bundle', payload);
       lastSyncStatus = {
@@ -231,9 +259,11 @@ export async function syncStateToLinuxAppliance(
         revisionNumber: state.appliance.activeRevisionNumber,
         nftSha256,
         syncedAt: new Date().toISOString(),
-        appliedTargets: resp.applied_services || ['nftables'],
+        appliedTargets: resp.applied_services || [],
+        failedTargets: resp.failed_targets || [],
+        rolledBack: Boolean(resp.rolled_back),
         warnings: resp.warnings || [],
-        message: resp.message || 'Committed cleanly via securegate-configd.',
+        message: resp.message || (resp.success ? 'Committed cleanly via securegate-configd.' : 'configd transactional failure'),
       };
       return lastSyncStatus;
     } catch (err) {
@@ -244,6 +274,8 @@ export async function syncStateToLinuxAppliance(
         nftSha256,
         syncedAt: new Date().toISOString(),
         appliedTargets: [],
+        failedTargets: ['configd-socket'],
+        rolledBack: false,
         warnings: [err instanceof Error ? err.message : 'configd apply error'],
         message: err instanceof Error ? err.message : 'configd socket communication failed',
       };
@@ -260,14 +292,26 @@ export async function syncStateToLinuxAppliance(
       'etc/kea/kea-dhcp4.conf': bundle.configs.kea_dhcp4,
       'etc/unbound/unbound.conf': bundle.configs.unbound,
       'etc/suricata/suricata.yaml': bundle.configs.suricata_yaml,
+      'etc/default/suricata': bundle.configs.suricata_defaults,
       'var/lib/suricata/rules/securegate-custom.rules': bundle.configs.suricata_rules,
       'etc/clamav/clamd.conf': bundle.configs.clamav,
+      'etc/c-icap/c-icap.conf': bundle.configs.cicap,
+      'etc/squidclamav.conf': bundle.configs.squidclamav,
       'etc/squid/conf.d/securegate-tls-app.conf': bundle.configs.squid_tls_app,
       'etc/swanctl/swanctl.conf': bundle.configs.swanctl,
       'etc/openvpn/server/server.conf': bundle.configs.openvpn,
       'etc/wireguard/wg0.conf': bundle.configs.wireguard,
       'etc/keepalived/keepalived.conf': bundle.configs.keepalived,
+      'etc/network/interfaces.d/securegate-ifaces.conf': bundle.configs.interfaces_cfg,
     };
+    for (const [k, v] of Object.entries(bundle.configs)) {
+      if (k.startsWith('rpz_')) {
+        fileMap[`var/lib/unbound/rpz/${k.slice(4)}.rpz`] = v;
+      } else if (k.startsWith('webcat_')) {
+        fileMap[`etc/squid/categories/${k.slice(7)}.domains`] = v;
+      }
+    }
+
     const written: string[] = [];
     for (const [rel, content] of Object.entries(fileMap)) {
       writeFileConfinedAtomic(stagingDir, rel, content);
@@ -280,6 +324,8 @@ export async function syncStateToLinuxAppliance(
       nftSha256,
       syncedAt: new Date().toISOString(),
       appliedTargets: written,
+      failedTargets: [],
+      rolledBack: false,
       warnings: [],
       message: `Staged ${written.length} validated OS service configs into confined staging directory.`,
     };
@@ -293,6 +339,8 @@ export async function syncStateToLinuxAppliance(
     nftSha256,
     syncedAt: new Date().toISOString(),
     appliedTargets: Object.keys(bundle.configs),
+    failedTargets: [],
+    rolledBack: false,
     warnings: [],
     message: `Compiled revision #${state.appliance.activeRevisionNumber} (preview mode; securegate-configd socket activates on bare-metal Debian/XG 430 hardware).`,
   };

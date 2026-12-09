@@ -11,6 +11,8 @@ import type {
 export interface AuthStatusResponse {
   requiresSetup: boolean;
   envOverrideActive: boolean;
+  httpsActive?: boolean;
+  managementPort?: number;
   product: string;
   vendor: string;
 }
@@ -30,6 +32,8 @@ export interface ApplianceSyncStatus {
   appliedTargets: string[];
   warnings: string[];
   message: string;
+  failedTargets?: string[];
+  rolledBack?: boolean;
 }
 
 export interface SystemOverviewResponse {
@@ -181,10 +185,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ password, confirmPassword }),
     }),
-  login: (username: string, password: string, roleOverride?: AdminRole) =>
+  login: (username: string, password: string) =>
     apiRequest<{ token: string; user: AuthUser }>('/api/v1/auth/login', {
       method: 'POST',
-      body: JSON.stringify({ username, password, roleOverride }),
+      body: JSON.stringify({ username, password }),
     }),
   logout: () => apiRequest<{ ok: boolean }>('/api/v1/auth/logout', { method: 'POST' }),
   getOverview: () => apiRequest<SystemOverviewResponse>('/api/v1/system/overview'),
@@ -200,14 +204,18 @@ export const api = {
       keaDhcp4Conf: string;
       unboundConf: string;
       suricataYaml: string;
+      suricataDefaults?: string;
       suricataCustomRules: string;
       clamavConf: string;
+      cicapConf?: string;
+      squidClamavConf?: string;
       tlsInspectionConf: string;
       squidTlsAppConf: string;
       swanctlConf: string;
       openVpnConf: string;
       wireguardConf: string;
       keepalivedConf: string;
+      interfacesCfg?: string;
     }>('/api/v1/system/service-configs'),
   applyOsConfigs: () =>
     apiRequest<{ syncStatus: ApplianceSyncStatus; state: SecureGateState }>('/api/v1/system/apply-os', {
@@ -322,11 +330,17 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  toggleDhcpScope: (id: string) =>
+    apiRequest<{ state: SecureGateState }>(`/api/v1/network/dhcp/${id}`, { method: 'PATCH' }),
+  deleteDhcpScope: (id: string) =>
+    apiRequest<{ state: SecureGateState }>(`/api/v1/network/dhcp/${id}`, { method: 'DELETE' }),
   updateInterface: (id: string, payload: Record<string, unknown>) =>
     apiRequest<{ state: SecureGateState }>(`/api/v1/network/interfaces/${id}`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
+  deleteInterface: (id: string) =>
+    apiRequest<{ state: SecureGateState }>(`/api/v1/network/interfaces/${id}`, { method: 'DELETE' }),
   updateZone: (id: string, payload: { allowDeviceManagement?: boolean; allowSsh?: boolean; allowPing?: boolean }) =>
     apiRequest<{ state: SecureGateState }>(`/api/v1/network/zones/${id}`, {
       method: 'PATCH',
@@ -358,6 +372,12 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
+  probeMultiWan: () =>
+    apiRequest<{
+      liveExecuted: boolean;
+      probes: Array<{ id: string; name: string; healthState: string; latencyMs: number; detail: string }>;
+      state: SecureGateState;
+    }>('/api/v1/network/multiwan/probe', { method: 'POST' }),
   createNetworkObject: (payload: Record<string, unknown>) =>
     apiRequest<{ state: SecureGateState }>('/api/v1/network/objects', {
       method: 'POST',
@@ -386,7 +406,7 @@ export const api = {
     apiRequest<{ state: SecureGateState }>(`/api/v1/network/routes/${id}`, { method: 'DELETE' }),
   getRbacMatrix: () =>
     apiRequest<{ matrix: Array<{ role: AdminRole; scope: string; permissions: string[] }> }>('/api/v1/rbac/matrix'),
-  createUser: (payload: Record<string, unknown>) =>
+  createUser: (payload: { username: string; email: string; role: AdminRole; password: string; displayName?: string; mfaEnabled?: boolean }) =>
     apiRequest<{ state: SecureGateState }>('/api/v1/users', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -395,6 +415,11 @@ export const api = {
     apiRequest<{ state: SecureGateState }>(`/api/v1/users/${id}`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
+    }),
+  setUserPassword: (id: string, password: string) =>
+    apiRequest<{ state: SecureGateState; ok: boolean }>(`/api/v1/users/${id}/password`, {
+      method: 'POST',
+      body: JSON.stringify({ password }),
     }),
   deleteUser: (id: string) =>
     apiRequest<{ state: SecureGateState }>(`/api/v1/users/${id}`, { method: 'DELETE' }),
@@ -475,6 +500,53 @@ export const api = {
     apiRequest<{ state: SecureGateState }>(`/api/v1/security/app-control/${id}`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
+    }),
+  updateWebCategoryDb: () =>
+    apiRequest<{
+      metadata: { version: string; lastUpdated: string; sourceFeed: string; totalEntries: number };
+      state: SecureGateState;
+    }>('/api/v1/security/web-filter/update-db', { method: 'POST' }),
+  getWebCategoryDbStatus: () =>
+    apiRequest<{ metadata: { version: string; lastUpdated: string; sourceFeed: string; totalEntries: number } }>(
+      '/api/v1/security/web-filter/db-status',
+    ),
+  inspectAppFlow: (payload: { protocol: 'TCP' | 'UDP'; dstPort: number; payloadHex?: string; tlsSni?: string }) =>
+    apiRequest<{
+      classification: {
+        application: string;
+        category: string;
+        confidence: 'L7_SIGNATURE' | 'SNI_METADATA' | 'PORT_HEURISTIC' | 'UNCLASSIFIED';
+        classificationReason: string;
+        canBeReliablyClassified: boolean;
+        policyAction: string;
+      };
+    }>('/api/v1/security/app-control/inspect', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  getAntivirusStatus: () =>
+    apiRequest<{
+      health: {
+        operational: boolean;
+        socketPath: string;
+        daemonVersion: string | null;
+        icapConfigured: boolean;
+        checkedAt: string;
+        detail: string;
+      };
+    }>('/api/v1/security/antivirus/status'),
+  scanAntivirusSample: (sampleType: 'clean' | 'eicar') =>
+    apiRequest<{
+      scanResult: {
+        executed: boolean;
+        clean: boolean;
+        signature: string | null;
+        bytesScanned: number;
+        detail: string;
+      };
+    }>('/api/v1/security/antivirus/scan-sample', {
+      method: 'POST',
+      body: JSON.stringify({ sampleType }),
     }),
   evaluateSecurityPolicy: (payload: { domain?: string; application?: string; category?: string; fileSizeMb?: number }) =>
     apiRequest<{

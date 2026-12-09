@@ -56,11 +56,11 @@ export function compileWireguardConfig(state: SecureGateState): string {
 
   const lines = [
     `# ITN SecureGate OS — WireGuard Remote Access (${state.appliance.hostname})`,
-    `# WireGuard Readiness: ${ovpn.wireguardPreviewReady ? 'READY' : 'STAGED'}`,
+    `# Service Enabled: ${ovpn.wireguardPreviewReady ? 'YES' : 'NO'}`,
     '[Interface]',
     `Address = ${serverIp}`,
     'ListenPort = 51820',
-    'PrivateKey = <MANAGED_IN_HARDWARE_OR_SYSCTL_KEYSTORE>',
+    'PostUp = wg set %i private-key /etc/wireguard/server.key',
     'MTU = 1420',
     '',
   ];
@@ -75,6 +75,55 @@ export function compileWireguardConfig(state: SecureGateState): string {
     lines.push('PersistentKeepalive = 25');
     lines.push('');
   });
+
+  return lines.join('\n');
+}
+
+export function compilePersistentInterfacesConfig(state: SecureGateState): string {
+  const lines = [
+    `# ITN SecureGate OS — Persistent Debian Network Interfaces (${state.appliance.hostname})`,
+    '# Target: /etc/network/interfaces.d/securegate-ifaces.conf',
+    '',
+  ];
+
+  for (const iface of state.interfaces) {
+    if (!iface.linuxName) continue;
+    if (iface.nicType === 'VLAN' && iface.parentInterface && iface.vlanId) {
+      lines.push(iface.adminUp ? `auto ${iface.linuxName}` : `# disabled: ${iface.linuxName}`);
+      lines.push(`iface ${iface.linuxName} inet static`);
+      lines.push(`  vlan-raw-device ${iface.parentInterface}`);
+      if (iface.ipv4Cidr) lines.push(`  address ${iface.ipv4Cidr}`);
+      lines.push(`  mtu ${iface.mtu}`);
+      lines.push('');
+    } else if (iface.nicType === 'BRIDGE') {
+      lines.push(iface.adminUp ? `auto ${iface.linuxName}` : `# disabled: ${iface.linuxName}`);
+      lines.push(`iface ${iface.linuxName} inet static`);
+      lines.push('  bridge_ports none');
+      lines.push('  bridge_stp off');
+      if (iface.ipv4Cidr) lines.push(`  address ${iface.ipv4Cidr}`);
+      lines.push(`  mtu ${iface.mtu}`);
+      lines.push('');
+    } else if (iface.nicType === 'BOND') {
+      lines.push(iface.adminUp ? `auto ${iface.linuxName}` : `# disabled: ${iface.linuxName}`);
+      lines.push(`iface ${iface.linuxName} inet static`);
+      lines.push('  bond-mode 802.3ad');
+      lines.push('  bond-miimon 100');
+      if (iface.ipv4Cidr) lines.push(`  address ${iface.ipv4Cidr}`);
+      lines.push(`  mtu ${iface.mtu}`);
+      lines.push('');
+    } else if (iface.addressMode === 'DHCP') {
+      lines.push(iface.adminUp ? `auto ${iface.linuxName}` : `# disabled: ${iface.linuxName}`);
+      lines.push(`iface ${iface.linuxName} inet dhcp`);
+      lines.push('');
+    } else if (iface.ipv4Cidr) {
+      lines.push(iface.adminUp ? `auto ${iface.linuxName}` : `# disabled: ${iface.linuxName}`);
+      lines.push(`iface ${iface.linuxName} inet static`);
+      lines.push(`  address ${iface.ipv4Cidr}`);
+      if (iface.gatewayV4) lines.push(`  gateway ${iface.gatewayV4}`);
+      lines.push(`  mtu ${iface.mtu}`);
+      lines.push('');
+    }
+  }
 
   return lines.join('\n');
 }

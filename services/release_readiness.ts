@@ -104,16 +104,27 @@ export function evaluateReleaseReadiness(
     firewallRules: state.firewallRules,
     natRules: state.natRules,
     qosPolicies: state.qosPolicies,
+    networkObjects: state.networkObjects,
+    serviceObjects: state.serviceObjects,
+    ips: state.ips,
+    webFilterPolicies: state.webFilterPolicies,
+    tlsInspection: state.tlsInspection,
+    appControlRules: state.appControlRules,
   });
   const hasFailClosed = compiledNft.includes('policy drop;') && compiledNft.includes('ct state established,related accept');
+  const hasNfqueueNoFastpathBypass =
+    state.ips.mode !== 'INLINE_IPS' ||
+    !state.ips.autoBlockEnabled ||
+    (compiledNft.includes('queue num 0-3 fanout') && !compiledNft.includes('flow add @fastpath'));
   checks.push({
     id: 'rel-nft-failclosed',
     category: 'Firewall Kernel',
-    title: 'Stateful nftables Fail-Closed Base Chains & Conntrack',
-    status: hasFailClosed ? 'PASS' : 'FAIL',
-    evidence: hasFailClosed
-      ? `Compiled ${state.firewallRules.length} firewall rules and ${state.natRules.length} NAT rules with default-drop input/forward chains.`
-      : 'Compiled nftables output missing default-drop policy or conntrack established rule.',
+    title: 'Stateful nftables Fail-Closed Base Chains & Inline Inspection Path',
+    status: hasFailClosed && hasNfqueueNoFastpathBypass ? 'PASS' : 'FAIL',
+    evidence:
+      hasFailClosed && hasNfqueueNoFastpathBypass
+        ? `Compiled ${state.firewallRules.length} firewall rules and ${state.natRules.length} NAT rules with default-drop chains${state.ips.mode === 'INLINE_IPS' ? ' and fail-closed NFQUEUE 0-3 (flowtable bypass disabled).' : '.'}`
+        : 'Compiled nftables output missing default-drop policy or flowtable offload still bypasses inline IPS.',
   });
 
   // 3. WAN management lockdown verification
@@ -140,11 +151,11 @@ export function evaluateReleaseReadiness(
     status: setupPending ? 'WARN' : 'PASS',
     evidence: setupPending
       ? 'First-run administrator password has not yet been claimed; claim or configure SECUREGATE_ADMIN_PASSCODE before field deployment.'
-      : `Administrator credentials protected (${options.envPasscodeActive ? 'env secret active' : 'scrypt claimed hash'}), ${RBAC_MATRIX.length} RBAC roles active${superAdmin?.mfaEnabled ? ', Super Admin MFA enabled' : ''}.`,
+      : `Administrator credentials protected (${options.envPasscodeActive ? 'env secret active' : 'per-user scrypt hashes'}), ${RBAC_MATRIX.length} RBAC roles active${superAdmin?.mfaEnabled ? ', Super Admin MFA enabled' : ''}.`,
     remediation: setupPending ? 'Set SECUREGATE_ADMIN_PASSCODE or complete the first-run claim dialog.' : undefined,
   });
 
-  // 5. Suricata IPS & Firmware signatures
+  // 5. Suricata IPS, ClamAV Runtime & Firmware signatures
   const catalog = getOfficialFirmwareCatalog();
   const sigsValid = catalog.every((pkg) => verifyFirmwarePackageSignature(pkg));
   checks.push({
@@ -157,13 +168,18 @@ export function evaluateReleaseReadiness(
       : 'One or more firmware bundles failed signature verification.',
   });
 
+  const clamdSockPresent = fs.existsSync(process.env.SECUREGATE_CLAMD_SOCKET || '/run/clamav/clamd.ctl');
+  const suricataPresent = fs.existsSync('/usr/bin/suricata') || fs.existsSync('/usr/sbin/suricata');
   checks.push({
     id: 'rel-ips-mode',
     category: 'Security Engines',
-    title: 'Suricata Inline IPS & Security Engine Posture',
-    status: state.ips.mode === 'INLINE_IPS' ? 'PASS' : 'WARN',
-    evidence: `Suricata mode: ${state.ips.mode} (${state.ips.totalSignatures} signatures); ClamAV max scan ${state.antivirus.maxScanSizeMb} MB; ${state.dns.blocklists.filter((b) => b.enabled).length} RPZ feeds enabled.`,
-    remediation: state.ips.mode !== 'INLINE_IPS' ? 'Switch Suricata to INLINE_IPS under IPS, Web, App & TLS before production cutover.' : undefined,
+    title: 'Suricata Inline IPS & ClamAV ICAP Runtime Verification',
+    status: state.ips.mode === 'INLINE_IPS' && clamdSockPresent && suricataPresent ? 'PASS' : 'WARN',
+    evidence: `Config compiled (${state.ips.mode}, ${state.ips.totalSignatures} sigs, ${state.dns.blocklists.filter((b) => b.enabled).length} RPZ feeds); Live host daemons: suricata=${suricataPresent ? 'PRESENT' : 'NOT_INSTALLED_IN_SANDBOX'}, clamd=${clamdSockPresent ? 'SOCKET_READY' : 'OFFLINE'}.`,
+    remediation:
+      !suricataPresent || !clamdSockPresent
+        ? 'Configs are validated and staged; install and boot the Debian 12 ISO on Sophos XG 430 hardware for live Suricata NFQUEUE + clamd ICAP scanning.'
+        : undefined,
   });
 
   // 6. High Availability & Snapshot Rollback

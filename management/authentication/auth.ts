@@ -1,9 +1,9 @@
-// ITN SecureGate OS — Authentication, scrypt Password Hashing, Bearer Tokens & RBAC
-// Enforces server-side permission checks across all 5 administrative roles.
+// ITN SecureGate OS — Independent Per-User Authentication, scrypt Hashing, Transport Guard & RBAC
+// Enforces server-side credential verification, authoritative role lookup, and HTTPS bearer protection.
 
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
-import type { AdminRole } from '../../engine/types.ts';
+import type { AdminRole, UserAccount } from '../../engine/types.ts';
 import { configStore } from '../configd/store.ts';
 
 const SESSION_SIGNING_KEY = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
@@ -90,8 +90,8 @@ export function revokeBearerToken(token: string): void {
   revokedTokens.add(token);
 }
 
-export function checkLoginRateLimit(ip: string): { allowed: boolean; retryAfterSec?: number } {
-  const entry = failedLoginTracker.get(ip);
+export function checkLoginRateLimit(key: string): { allowed: boolean; retryAfterSec?: number } {
+  const entry = failedLoginTracker.get(key);
   if (!entry) return { allowed: true };
   if (entry.lockedUntil > Date.now()) {
     return { allowed: false, retryAfterSec: Math.ceil((entry.lockedUntil - Date.now()) / 1000) };
@@ -99,18 +99,18 @@ export function checkLoginRateLimit(ip: string): { allowed: boolean; retryAfterS
   return { allowed: true };
 }
 
-export function recordFailedLogin(ip: string): void {
-  const entry = failedLoginTracker.get(ip) ?? { count: 0, lockedUntil: 0 };
+export function recordFailedLogin(key: string): void {
+  const entry = failedLoginTracker.get(key) ?? { count: 0, lockedUntil: 0 };
   entry.count += 1;
   if (entry.count >= 5) {
     entry.lockedUntil = Date.now() + 60_000;
     entry.count = 0;
   }
-  failedLoginTracker.set(ip, entry);
+  failedLoginTracker.set(key, entry);
 }
 
-export function clearFailedLogins(ip: string): void {
-  failedLoginTracker.delete(ip);
+export function clearFailedLogins(key: string): void {
+  failedLoginTracker.delete(key);
 }
 
 export function isSetupRequired(): boolean {
@@ -131,6 +131,87 @@ export function verifyAdminPasscode(candidate: string): boolean {
   return verifyPasswordScrypt(candidate, claimedHash);
 }
 
+export function verifyUserCredentials(
+  username: string,
+  candidatePassword: string,
+): { ok: true; user: UserAccount } | { ok: false; reason: string } {
+  const cleanUsername = username.trim().toLowerCase();
+  if (!cleanUsername || !candidatePassword) {
+    return { ok: false, reason: 'Username and password are required.' };
+  }
+
+  const state = configStore.getState();
+  const matchedUser = state.users.find((u) => u.username.toLowerCase() === cleanUsername);
+  if (!matchedUser) {
+    return { ok: false, reason: 'Invalid username or password.' };
+  }
+  if (!matchedUser.isActive) {
+    return { ok: false, reason: 'Administrator account is disabled.' };
+  }
+
+  // Primary superadmin may authenticate via env bootstrap secret or claimed scrypt hash
+  if (matchedUser.username === 'superadmin') {
+    const envPass = process.env.SECUREGATE_ADMIN_PASSCODE?.trim();
+    if (envPass) {
+      const a = Buffer.from(candidatePassword, 'utf8');
+      const b = Buffer.from(envPass, 'utf8');
+      if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+        return { ok: true, user: matchedUser };
+      }
+      return { ok: false, reason: 'Invalid username or password.' };
+    }
+  }
+
+  const userHash = configStore.getUserCredentialHash(matchedUser.username);
+  if (!userHash) {
+    return {
+      ok: false,
+      reason: 'No password has been provisioned for this account. A Super Administrator must set an independent password.',
+    };
+  }
+  if (!verifyPasswordScrypt(candidatePassword, userHash)) {
+    return { ok: false, reason: 'Invalid username or password.' };
+  }
+  return { ok: true, user: matchedUser };
+}
+
+export function isRequestOverTls(req: Request): boolean {
+  const socketEncrypted = Boolean((req.socket as { encrypted?: boolean } | undefined)?.encrypted);
+  const fwdProto = req.headers['x-forwarded-proto']?.toString().split(',')[0]?.trim().toLowerCase();
+  return req.secure || socketEncrypted || fwdProto === 'https';
+}
+
+export function requireSecureTransport(httpsActive: boolean) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const enforceStrictTls = httpsActive || process.env.SECUREGATE_REQUIRE_HTTPS === '1';
+    if (!enforceStrictTls) {
+      next();
+      return;
+    }
+
+    const remoteAddr = req.ip || req.socket.remoteAddress || '';
+    const isLoopback =
+      remoteAddr === '127.0.0.1' ||
+      remoteAddr === '::1' ||
+      remoteAddr === '::ffff:127.0.0.1';
+
+    if (isRequestOverTls(req) || isLoopback) {
+      next();
+      return;
+    }
+
+    const hasBearer = Boolean(req.headers.authorization?.startsWith('Bearer '));
+    const isAuthMutation = req.path === '/auth/login' || req.path === '/auth/setup';
+    if (hasBearer || isAuthMutation || req.method !== 'GET') {
+      res.status(426).json({
+        error: 'HTTPS required: Bearer tokens and credentials cannot be transmitted over unencrypted HTTP. Connect via https://<host>:4444.',
+      });
+      return;
+    }
+    next();
+  };
+}
+
 export function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
@@ -143,7 +224,16 @@ export function requireAuth(req: AuthenticatedRequest, res: Response, next: Next
     res.status(401).json({ error: 'Invalid or expired session token.' });
     return;
   }
-  req.session = session;
+  // Authoritatively verify user is still active & role matches server state
+  const liveUser = configStore.getState().users.find((u) => u.username === session.username);
+  if (!liveUser || !liveUser.isActive) {
+    res.status(401).json({ error: 'User account is disabled or removed.' });
+    return;
+  }
+  req.session = {
+    ...session,
+    role: liveUser.role,
+  };
   next();
 }
 

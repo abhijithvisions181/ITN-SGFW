@@ -2,12 +2,19 @@
 // Compiles deterministic security daemon configurations and evaluates traffic targets against active policies.
 
 import type { SecureGateState } from '../engine/types.ts';
+import { compileAppDpiSuricataRules, inspectFlowMetadataAndPayload } from './app_dpi.ts';
+import { categorizeAndEvaluateUrl } from './web_categorizer.ts';
 
 export interface SecurityEvaluationInput {
   domain?: string;
+  url?: string;
   application?: string;
   category?: string;
   fileSizeMb?: number;
+  protocol?: 'TCP' | 'UDP';
+  dstPort?: number;
+  payloadHex?: string;
+  tlsSni?: string;
 }
 
 export interface SecurityEvaluationStage {
@@ -42,24 +49,27 @@ export function compileSuricataCustomRules(state: SecureGateState): string {
   const actionVerb = isInline ? 'drop' : 'alert';
 
   const lines: string[] = [
-    `# ITN SecureGate OS — Auto-Generated Suricata Rules (${state.appliance.hostname})`,
-    `# Mode: ${state.ips.mode} | Auto-Block: ${state.ips.autoBlockEnabled ? 'ENABLED' : 'DISABLED'}`,
+    `# ITN SecureGate OS — Auto-Generated Suricata IPS & L7 DPI Rules (${state.appliance.hostname})`,
+    `# Mode: ${state.ips.mode} | Auto-Block: ${state.ips.autoBlockEnabled ? 'ENABLED' : 'DISABLED'} | NFQUEUE Fail-Open: no`,
     '',
   ];
 
   let sid = 9000100;
 
-  // IPS Policy baseline signature groups
+  // 1. IPS Policy baseline signature groups
   for (const pol of state.ips.policies) {
     if (!pol.enabled) continue;
     const polAction = state.ips.mode === 'INLINE_IPS' && pol.action === 'DROP' ? 'drop' : 'alert';
     lines.push(`# Policy: ${sanitizeRuleString(pol.name)} (Threshold ${pol.severityThreshold})`);
     lines.push(
-      `${polAction} tcp $EXTERNAL_NET any -> $HOME_NET any (msg:"SecureGate IPS [${sanitizeRuleString(pol.name)}] Exploit Signature Enforcement"; flow:established,to_server; classtype:attempted-admin; priority:${pol.severityThreshold === 'CRITICAL' ? 1 : pol.severityThreshold === 'HIGH' ? 2 : 3}; sid:${sid++}; rev:1;)`,
+      `${polAction} tcp $EXTERNAL_NET any -> $HOME_NET any (msg:"SecureGate IPS [${sanitizeRuleString(pol.name)}] Shellshock / Bash Env Header"; flow:established,to_server; content:"() {"; http_header; classtype:attempted-admin; priority:${pol.severityThreshold === 'CRITICAL' ? 1 : pol.severityThreshold === 'HIGH' ? 2 : 3}; sid:${sid++}; rev:2;)`,
+    );
+    lines.push(
+      `${polAction} tcp $EXTERNAL_NET any -> $HOME_NET any (msg:"SecureGate IPS [${sanitizeRuleString(pol.name)}] JNDI Log4j Lookup"; flow:established,to_server; content:"${'${'}jndi:"; nocase; classtype:attempted-admin; priority:1; sid:${sid++}; rev:2;)`,
     );
   }
 
-  // Web Filter / DNS RPZ domain deny rules for TLS SNI and DNS inspection
+  // 2. Web Filter / DNS RPZ domain deny rules for TLS SNI and DNS inspection
   const denyDomains = state.webFilterPolicies.flatMap((p) => (p.enabled ? p.denyList : []));
   if (denyDomains.length > 0) {
     lines.push('');
@@ -67,31 +77,20 @@ export function compileSuricataCustomRules(state: SecureGateState): string {
     for (const dom of denyDomains) {
       const safeDom = sanitizeRuleString(dom);
       lines.push(
-        `${actionVerb} tls $HOME_NET any -> $EXTERNAL_NET any (msg:"SecureGate Web Deny SNI ${safeDom}"; tls.sni; content:"${safeDom}"; nocase; endswith; sid:${sid++}; rev:1;)`,
+        `${actionVerb} tls $HOME_NET any -> $EXTERNAL_NET any (msg:"SecureGate Web Deny SNI ${safeDom}"; tls.sni; content:"${safeDom}"; nocase; endswith; sid:${sid++}; rev:2;)`,
       );
       lines.push(
-        `${actionVerb} dns $HOME_NET any -> any 53 (msg:"SecureGate DNS Deny ${safeDom}"; dns.query; content:"${safeDom}"; nocase; endswith; sid:${sid++}; rev:1;)`,
+        `${actionVerb} dns $HOME_NET any -> any 53 (msg:"SecureGate DNS Deny ${safeDom}"; dns.query; content:"${safeDom}"; nocase; endswith; sid:${sid++}; rev:2;)`,
       );
     }
   }
 
-  // L7 Application Control signatures
-  const activeApps = state.appControlRules.filter((r) => r.enabled && r.action !== 'ALLOW');
-  if (activeApps.length > 0) {
+  // 3. Real L7 DPI + Encrypted Metadata Application Control Rules (BitTorrent, Tor, WireGuard, DoH, YouTube, etc.)
+  const dpiRules = compileAppDpiSuricataRules(state, 9100000);
+  if (dpiRules.length > 0) {
     lines.push('');
-    lines.push('# L7 Application Control Enforcement');
-    for (const app of activeApps) {
-      const safeApp = sanitizeRuleString(app.application);
-      const verb = app.action === 'BLOCK' && isInline ? 'drop' : 'alert';
-      const keyword = safeApp.toLowerCase().includes('torrent')
-        ? 'BitTorrent'
-        : safeApp.toLowerCase().includes('tor')
-          ? 'torproject'
-          : safeApp.split(' ')[0].toLowerCase();
-      lines.push(
-        `${verb} tcp $HOME_NET any -> $EXTERNAL_NET any (msg:"SecureGate App Control [${app.action}] ${safeApp}"; flow:to_server; content:"${keyword}"; nocase; sid:${sid++}; rev:1;)`,
-      );
-    }
+    lines.push('# L7 DPI Protocol Signatures & Encrypted Metadata (SNI / ALPN / NFQ Mark)');
+    lines.push(...dpiRules);
   }
 
   return lines.join('\n');
@@ -104,7 +103,10 @@ export function compileClamavConfig(state: SecureGateState): string {
     `# Signature Database: ${av.signatureVersion} (Updated ${av.lastSignatureUpdate})`,
     'LocalSocket /run/clamav/clamd.ctl',
     'FixStaleSocket true',
+    'LocalSocketMode 660',
     'User clamav',
+    'TCPSocket 3310',
+    'TCPAddr 127.0.0.1',
     'ScanPE true',
     'ScanELF true',
     'ScanOLE2 true',
@@ -113,7 +115,7 @@ export function compileClamavConfig(state: SecureGateState): string {
     'ScanArchive true',
     `MaxScanSize ${av.maxScanSizeMb}M`,
     `MaxFileSize ${av.maxScanSizeMb}M`,
-    'StreamMaxLength 50M',
+    `StreamMaxLength ${av.maxScanSizeMb}M`,
     '',
     '# SecureGate Proxy / ICAP Inspection Toggles',
     `# SCAN_HTTP_DOWNLOADS=${av.scanHttpDownloads ? 'yes' : 'no'}`,
@@ -130,8 +132,8 @@ export function compileTlsInspectionPolicyConfig(state: SecureGateState): string
     `# ITN SecureGate OS — SSL/TLS Deep Inspection Policy (${state.appliance.hostname})`,
     `tls_inspection_enabled = ${tls.enabled ? 'yes' : 'no'}`,
     `ca_common_name = "${sanitizeRuleString(tls.caName)}"`,
-    'ca_cert_path = "/etc/securegate/pki/inspection-ca.crt"',
-    'ca_key_path = "/etc/securegate/pki/inspection-ca.key"',
+    'ca_cert_path = "/etc/securegate/certs/tls-ca.crt"',
+    'ca_key_path = "/etc/securegate/certs/tls-ca.key"',
     `min_tls_version = "${tls.minTlsVersion}"`,
     `fail_open_on_untrusted = ${tls.failOpenOnUntrusted ? 'yes' : 'no'}`,
     '',
@@ -151,70 +153,69 @@ export function evaluateSecurityPolicy(
   const stages: SecurityEvaluationStage[] = [];
   let verdict: 'ALLOW' | 'BLOCK' | 'THROTTLE' = 'ALLOW';
 
-  const domain = (input.domain || '').trim().toLowerCase();
+  const targetUrlOrDomain = (input.url || input.domain || '').trim().toLowerCase();
   const application = (input.application || '').trim();
   const category = (input.category || '').trim();
   const fileSizeMb = Number(input.fileSizeMb ?? 0);
 
-  // 1. Unbound DNS RPZ blocklists + Web Filter allow/deny/category check
-  const webPolicy = state.webFilterPolicies[0];
-  const allowMatched = Boolean(domain && webPolicy?.allowList.some((p) => matchesDomainPattern(domain, p)));
-
-  if (domain && !allowMatched) {
-    const denyMatched = webPolicy?.enabled && webPolicy.denyList.some((p) => matchesDomainPattern(domain, p));
-    if (denyMatched) {
+  // 1. Web Categorizer & Unbound DNS RPZ check
+  if (targetUrlOrDomain) {
+    const catResult = categorizeAndEvaluateUrl(targetUrlOrDomain, state, {
+      explicitCategory: category || undefined,
+    });
+    if (catResult.verdict === 'BLOCK') {
       verdict = 'BLOCK';
       stages.push({
-        engine: 'WEB_FILTER',
+        engine:
+          catResult.reason.includes('custom denylist') ||
+          (catResult.matchedCategory !== 'Phishing' && catResult.matchedCategory !== 'Malware')
+            ? 'WEB_FILTER'
+            : 'DNS_RPZ',
         outcome: 'BLOCK',
-        detail: `Domain "${domain}" matched custom Web & DNS deny list (${webPolicy.inspectionScope}).`,
-      });
-    } else if (
-      category &&
-      webPolicy?.enabled &&
-      webPolicy.blockedCategories.some((c) => c.toLowerCase() === category.toLowerCase())
-    ) {
-      verdict = 'BLOCK';
-      stages.push({
-        engine: 'WEB_FILTER',
-        outcome: 'BLOCK',
-        detail: `Category "${category}" is blocked under policy "${webPolicy.name}".`,
+        detail: `${catResult.reason} [Category: ${catResult.matchedCategory}, Reputation: ${catResult.reputationScore}/100 ${catResult.reputationLabel}]`,
       });
     } else {
-      const enabledFeeds = state.dns.blocklists.filter((b) => b.enabled);
-      const rpzKeywordHit =
-        enabledFeeds.find(
-          (f) =>
-            (f.category === 'Phishing' && domain.includes('phish')) ||
-            (f.category === 'Malware' && (domain.includes('malware') || domain.includes('c2'))) ||
-            (f.category === 'Cryptojacking' && domain.includes('miner')),
-        ) || null;
-
-      if (rpzKeywordHit) {
-        verdict = 'BLOCK';
-        stages.push({
-          engine: 'DNS_RPZ',
-          outcome: 'BLOCK',
-          detail: `Unbound DNS RPZ returned NXDOMAIN via "${rpzKeywordHit.name}".`,
-        });
-      } else {
-        stages.push({
-          engine: 'DNS_RPZ',
-          outcome: 'ALLOW',
-          detail: `Passed ${enabledFeeds.length} active Unbound RPZ feeds${webPolicy?.safeBrowsing ? ' + Safe Browsing' : ''}.`,
-        });
-      }
+      stages.push({
+        engine: 'WEB_FILTER',
+        outcome: 'ALLOW',
+        detail: `${catResult.reason}`,
+      });
     }
-  } else if (domain && allowMatched) {
-    stages.push({
-      engine: 'WEB_FILTER',
-      outcome: 'ALLOW',
-      detail: `Domain "${domain}" explicitly permitted by Web Filter allowlist.`,
-    });
   }
 
-  // 2. L7 Application Control check
-  if (application) {
+  // 2. Real L7 Application Control & DPI classification
+  if (input.payloadHex || input.tlsSni || input.dstPort) {
+    const dpiRes = inspectFlowMetadataAndPayload(
+      {
+        protocol: input.protocol || 'TCP',
+        dstPort: input.dstPort || 443,
+        payloadHex: input.payloadHex,
+        tlsSni: input.tlsSni || targetUrlOrDomain,
+      },
+      state,
+    );
+    if (dpiRes.policyAction === 'BLOCK') {
+      verdict = 'BLOCK';
+      stages.push({
+        engine: 'APP_CONTROL',
+        outcome: 'BLOCK',
+        detail: `DPI detected "${dpiRes.application}" (${dpiRes.confidence}): ${dpiRes.classificationReason}`,
+      });
+    } else if (dpiRes.policyAction === 'THROTTLE') {
+      if (verdict !== 'BLOCK') verdict = 'THROTTLE';
+      stages.push({
+        engine: 'APP_CONTROL',
+        outcome: 'THROTTLE',
+        detail: `DPI matched "${dpiRes.application}" (${dpiRes.confidence}); marked for ${dpiRes.bandwidthLimitMbps ?? 10} Mbps tc HTB cap.`,
+      });
+    } else {
+      stages.push({
+        engine: 'APP_CONTROL',
+        outcome: 'ALLOW',
+        detail: `${dpiRes.application} [${dpiRes.confidence}]: ${dpiRes.classificationReason}`,
+      });
+    }
+  } else if (application) {
     const matchedApp = state.appControlRules.find(
       (r) => r.enabled && r.application.toLowerCase().includes(application.toLowerCase()),
     );
@@ -231,7 +232,7 @@ export function evaluateSecurityPolicy(
         stages.push({
           engine: 'APP_CONTROL',
           outcome: 'THROTTLE',
-          detail: `Throttled "${matchedApp.application}" to ${matchedApp.bandwidthLimitMbps ?? 15} Mbps ceiling.`,
+          detail: `Throttled "${matchedApp.application}" to ${matchedApp.bandwidthLimitMbps ?? 15} Mbps via Suricata ct mark + tc HTB.`,
         });
       } else {
         stages.push({
@@ -250,7 +251,8 @@ export function evaluateSecurityPolicy(
   }
 
   // 3. TLS Inspection check
-  if (domain) {
+  if (targetUrlOrDomain) {
+    const hostOnly = targetUrlOrDomain.replace(/^https?:\/\//, '').split('/')[0];
     if (!state.tlsInspection.enabled) {
       stages.push({
         engine: 'TLS_INSPECTION',
@@ -258,18 +260,18 @@ export function evaluateSecurityPolicy(
         detail: `TLS Deep Inspection is disabled; SNI metadata inspected passively (${state.tlsInspection.minTlsVersion}+).`,
       });
     } else {
-      const excluded = state.tlsInspection.excludedDomains.find((pat) => matchesDomainPattern(domain, pat));
+      const excluded = state.tlsInspection.excludedDomains.find((pat) => matchesDomainPattern(hostOnly, pat));
       if (excluded) {
         stages.push({
           engine: 'TLS_INSPECTION',
           outcome: 'BYPASS',
-          detail: `TLS decryption bypassed for pinned/sensitive host matching "${excluded}".`,
+          detail: `TLS decryption spliced/bypassed for pinned/sensitive host matching "${excluded}".`,
         });
       } else {
         stages.push({
           engine: 'TLS_INSPECTION',
           outcome: 'INSPECT',
-          detail: `Decrypted via ${state.tlsInspection.caName} (min ${state.tlsInspection.minTlsVersion}).`,
+          detail: `Decrypted on Squid :3129 via ${state.tlsInspection.caName} (min ${state.tlsInspection.minTlsVersion}, cert verification=${state.tlsInspection.failOpenOnUntrusted ? 'WARN' : 'STRICT_DROP'}).`,
         });
       }
     }
@@ -280,10 +282,10 @@ export function evaluateSecurityPolicy(
   stages.push({
     engine: 'SURICATA_IPS',
     outcome: state.ips.mode === 'INLINE_IPS' ? 'INSPECT' : 'ALERT',
-    detail: `${state.ips.mode === 'INLINE_IPS' ? 'Inline NFQUEUE drop' : 'Passive AF_PACKET alert'} across ${activePolicies.length} enabled IPS policy profile(s) (${state.ips.totalSignatures.toLocaleString()} signatures).`,
+    detail: `${state.ips.mode === 'INLINE_IPS' ? 'Inline NFQUEUE (q0-3 fail-closed, flowtable offload disabled)' : 'Passive AF_PACKET alert'} across ${activePolicies.length} enabled IPS policy profile(s).`,
   });
 
-  // 5. ClamAV Malware scan check
+  // 5. ClamAV ICAP Malware scan check
   if (fileSizeMb > 0) {
     if (!state.antivirus.scanHttpDownloads) {
       stages.push({
@@ -301,7 +303,7 @@ export function evaluateSecurityPolicy(
       stages.push({
         engine: 'CLAMAV_AV',
         outcome: 'INSPECT',
-        detail: `Scanned ${fileSizeMb} MB stream against ClamAV ${state.antivirus.signatureVersion}.`,
+        detail: `Routed to Squid -> c-icap:1344 -> clamd socket for ${fileSizeMb} MB stream scan (${state.antivirus.signatureVersion}).`,
       });
     }
   }
@@ -310,7 +312,7 @@ export function evaluateSecurityPolicy(
     verdict === 'BLOCK'
       ? 'Traffic blocked by active Security Services enforcement.'
       : verdict === 'THROTTLE'
-        ? 'Traffic permitted with L7 Application Control bandwidth throttling.'
+        ? 'Traffic permitted with L7 DPI + kernel tc HTB bandwidth shaping.'
         : 'Traffic permitted after passing active Security Services checks.';
 
   return { verdict, summary, stages };

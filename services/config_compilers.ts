@@ -1,6 +1,6 @@
 // ITN SecureGate OS — Deterministic Linux Daemon Configuration Compilers
-// Generates FRRouting, Kea DHCPv4, Unbound DNS, Suricata IPS, strongSwan swanctl, and Keepalived configs
-// from the validated transactional SecureGateState.
+// Generates FRRouting, Kea DHCPv4, Unbound DNS + RPZ, Suricata NFQUEUE IPS, c-icap + ClamAV,
+// Squid Web Filter + TLS Bump, strongSwan swanctl, OpenVPN/WireGuard, Keepalived, and Persistent Interfaces.
 
 import type { SecureGateState } from '../engine/types.ts';
 import {
@@ -8,21 +8,33 @@ import {
   compileSuricataCustomRules,
   compileTlsInspectionPolicyConfig,
 } from '../security/security_engine.ts';
-import { compileOpenVpnServerConfig, compileWireguardConfig } from './enterprise_services.ts';
+import { compileCicapConfig, compileSquidClamavConfig } from '../security/clamav_scanner.ts';
+import { compileUnboundRpzZones, compileWebCategoryFiles, slugifyCategory } from '../security/web_categorizer.ts';
+import {
+  compileOpenVpnServerConfig,
+  compilePersistentInterfacesConfig,
+  compileWireguardConfig,
+} from './enterprise_services.ts';
 
 export interface CompiledServiceConfigs {
   frrConf: string;
   keaDhcp4Conf: string;
   unboundConf: string;
+  rpzZones: Record<string, string>;
   suricataYaml: string;
+  suricataDefaults: string;
   suricataCustomRules: string;
   clamavConf: string;
+  cicapConf: string;
+  squidClamavConf: string;
   tlsInspectionConf: string;
   squidTlsAppConf: string;
+  webCategoryFiles: Record<string, string>;
   swanctlConf: string;
   openVpnConf: string;
   wireguardConf: string;
   keepalivedConf: string;
+  interfacesCfg: string;
 }
 
 export function compileFrrConfig(state: SecureGateState): string {
@@ -68,7 +80,7 @@ export function compileKeaDhcp4Config(state: SecureGateState): string {
         id: idx + 1,
         subnet: s.subnetCidr,
         pools: [{ pool: `${s.rangeStart} - ${s.rangeEnd}` }],
-        option_data: [
+        'option-data': [
           { name: 'routers', data: s.gateway },
           { name: 'domain-name-servers', data: s.dnsServers },
         ],
@@ -100,7 +112,7 @@ export function compileUnboundConfig(state: SecureGateState): string {
 
   for (const iface of lanInterfaces) {
     const ipOnly = iface.ipv4Cidr.split('/')[0];
-    lines.push(`  interface: ${ipOnly}`);
+    if (ipOnly) lines.push(`  interface: ${ipOnly}`);
   }
   lines.push('  access-control: 127.0.0.0/8 allow');
   lines.push('  access-control: 192.168.0.0/16 allow');
@@ -133,11 +145,12 @@ export function compileUnboundConfig(state: SecureGateState): string {
   const enabledFeeds = state.dns.blocklists.filter((b) => b.enabled);
   if (enabledFeeds.length > 0) {
     lines.push('');
-    lines.push('# Active Unbound RPZ Threat Blocklist Feeds');
+    lines.push('# Active Unbound RPZ Threat Blocklist Feeds (files materialized by securegate-configd)');
     for (const feed of enabledFeeds) {
+      const safeSlug = feed.id.replace(/[^a-zA-Z0-9_-]/g, '');
       lines.push('rpz:');
-      lines.push(`  name: "${feed.id}.rpz.securegate.local"`);
-      lines.push(`  zonefile: "/var/lib/unbound/rpz/${feed.id}.rpz" # ${feed.name} (${feed.entries} entries)`);
+      lines.push(`  name: "${safeSlug}.rpz.securegate.local"`);
+      lines.push(`  zonefile: "/var/lib/unbound/rpz/${safeSlug}.rpz"`);
       lines.push('  rpz-action-override: nxdomain');
     }
   }
@@ -154,15 +167,33 @@ export function compileUnboundConfig(state: SecureGateState): string {
 
 export function compileSuricataConfig(state: SecureGateState): string {
   const wanIfaces = state.interfaces.filter((i) => i.zoneId === 'z-wan' && i.adminUp);
+  const inline = state.ips.mode === 'INLINE_IPS' && state.ips.autoBlockEnabled;
   const lines = [
     '%YAML 1.1',
     '---',
-    `# ITN SecureGate OS — Suricata ${state.ips.mode === 'INLINE_IPS' ? 'Inline IPS (NFQUEUE)' : 'Passive IDS (AF_PACKET)'}`,
+    `# ITN SecureGate OS — Suricata ${inline ? 'Inline IPS (NFQUEUE 0-3 Fail-Closed)' : 'Passive IDS (AF_PACKET)'}`,
     'vars:',
     '  address-groups:',
     '    HOME_NET: "[192.168.0.0/16,10.0.0.0/8,172.16.0.0/12]"',
     '    EXTERNAL_NET: "!$HOME_NET"',
     'default-log-dir: /var/log/securegate/suricata/',
+    'app-layer:',
+    '  protocols:',
+    '    tls:',
+    '      enabled: yes',
+    '      detection-ports:',
+    '        dp: 443',
+    '    http:',
+    '      enabled: yes',
+    '    dns:',
+    '      tcp:',
+    '        enabled: yes',
+    '      udp:',
+    '        enabled: yes',
+    '    ssh:',
+    '      enabled: yes',
+    '    sip:',
+    '      enabled: yes',
     'outputs:',
     '  - eve-log:',
     '      enabled: yes',
@@ -177,7 +208,7 @@ export function compileSuricataConfig(state: SecureGateState): string {
     '        - http',
   ];
 
-  if (state.ips.mode === 'INLINE_IPS') {
+  if (inline) {
     lines.push('nfq:');
     lines.push('  mode: accept');
     lines.push('  fail-open: no');
@@ -195,6 +226,18 @@ export function compileSuricataConfig(state: SecureGateState): string {
   lines.push('  - suricata.rules');
   lines.push('  - securegate-custom.rules');
   return lines.join('\n');
+}
+
+export function compileSuricataDefaults(state: SecureGateState): string {
+  const inline = state.ips.mode === 'INLINE_IPS' && state.ips.autoBlockEnabled;
+  const primaryWan = state.interfaces.find((i) => i.zoneId === 'z-wan' && i.adminUp)?.linuxName || 'eth0';
+  return [
+    `# ITN SecureGate OS — Suricata Systemd Environment (${state.appliance.hostname})`,
+    'RUN=yes',
+    'SURCONF=/etc/suricata/suricata.yaml',
+    inline ? 'LISTENMODE=nfqueue' : 'LISTENMODE=af-packet',
+    inline ? 'NFQUEUE="-q 0 -q 1 -q 2 -q 3"' : `IFACE=${primaryWan}`,
+  ].join('\n');
 }
 
 export function compileSwanctlConfig(state: SecureGateState): string {
@@ -234,7 +277,7 @@ export function compileKeepalivedConfig(state: SecureGateState): string {
   if (state.ha.mode === 'STANDALONE') {
     return [
       `! ITN SecureGate OS — Keepalived VRRP HA (${state.ha.mode})`,
-      '! Appliance running in standalone single-node mode; VRRP failover is standby/inactive.',
+      '! Appliance running in standalone single-node mode; keepalived unit is stopped.',
       `! Target Heartbeat Interface: ${state.ha.heartbeatInterface} | VRID: ${state.ha.virtualRouterId}`,
     ].join('\n');
   }
@@ -264,18 +307,6 @@ export function compileKeepalivedConfig(state: SecureGateState): string {
   ].join('\n');
 }
 
-const APP_SIGNATURE_DOMAINS: Record<string, string[]> = {
-  youtube: ['.youtube.com', '.googlevideo.com', '.ytimg.com'],
-  telegram: ['.telegram.org', '.t.me', '.telegram.me'],
-  bittorrent: ['.bittorrent.com', '.utorrent.com'],
-  tiktok: ['.tiktok.com', '.tiktokcdn.com', '.musical.ly'],
-  netflix: ['.netflix.com', '.nflxvideo.net'],
-  whatsapp: ['.whatsapp.com', '.whatsapp.net'],
-  zoom: ['.zoom.us'],
-  slack: ['.slack.com'],
-  steam: ['.steampowered.com', '.steamcontent.com'],
-};
-
 function sanitizeAclDomain(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9*.-]/g, '').toLowerCase();
 }
@@ -283,17 +314,21 @@ function sanitizeAclDomain(raw: string): string {
 export function compileSquidTlsAppConfig(state: SecureGateState): string {
   const webPolicy = state.webFilterPolicies[0];
   const tls = state.tlsInspection;
-  const blockedApps = state.appControlRules.filter((r) => r.enabled && r.action === 'BLOCK');
-  const throttledApps = state.appControlRules.filter((r) => r.enabled && r.action === 'THROTTLE');
 
   const lines = [
-    `# ITN SecureGate OS — Squid Transparent TLS Inspection, Web Filter & L7 App Shaper (${state.appliance.hostname})`,
+    `# ITN SecureGate OS — Squid Transparent Web Filter, TLS Inspection & ICAP AV Proxy (${state.appliance.hostname})`,
     '# Target: /etc/squid/conf.d/securegate-tls-app.conf',
-    'http_port 3128',
+    '# Note: L7 Application Control & Bandwidth Throttling run in Suricata NFQUEUE + nftables ct mark + tc HTB (not Squid delay_pools).',
+    'http_port 3127',
+    'http_port 3128 intercept',
     tls.enabled
-      ? 'https_port 3129 intercept ssl-bump cert=/etc/securegate/certs/tls-ca.crt key=/etc/securegate/certs/tls-ca.key generate-host-certificates=on dynamic_cert_mem_cache_size=16MB'
-      : '# TLS Deep Inspection disabled (SNI peek/splice metadata mode only)',
+      ? `https_port 3129 intercept ssl-bump cert=/etc/securegate/certs/tls-ca.crt key=/etc/securegate/certs/tls-ca.key generate-host-certificates=on dynamic_cert_mem_cache_size=16MB options=NO_SSLv3,NO_TLSv1,NO_TLSv1_1${tls.minTlsVersion === 'TLS1.3' ? ',NO_TLSv1_2' : ''}`
+      : '# TLS Deep Inspection disabled (transparent HTTP filtering only; HTTPS routed directly via nftables)',
     'sslcrtd_program /usr/lib/squid/security_file_certgen -s /var/spool/squid/ssl_db -M 16MB',
+    'tls_outgoing_options cafile=/etc/ssl/certs/ca-certificates.crt',
+    tls.failOpenOnUntrusted
+      ? 'sslproxy_cert_error allow all'
+      : 'sslproxy_cert_error deny all',
     '',
     '# Certificate-Pinning & Exclusion Splice List',
   ];
@@ -309,50 +344,66 @@ export function compileSquidTlsAppConfig(state: SecureGateState): string {
   lines.push(tls.enabled ? 'ssl_bump bump all' : 'ssl_bump splice all');
   lines.push('');
 
+  // Scoped LAN client network ACLs
+  const lanCidrs = state.interfaces
+    .filter((i) => i.zoneId === 'z-lan' && i.adminUp && i.ipv4Cidr)
+    .map((i) => {
+      const [ip, mask] = i.ipv4Cidr.split('/');
+      const parts = ip.split('.');
+      if (parts.length === 4 && mask === '24') {
+        return `${parts[0]}.${parts[1]}.${parts[2]}.0/24`;
+      }
+      return i.ipv4Cidr;
+    });
+  const uniqueSubnets = Array.from(new Set(['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', ...lanCidrs]));
+  lines.push(`acl localnet src ${uniqueSubnets.join(' ')}`);
+
   if (webPolicy?.enabled) {
-    lines.push('# Web Filter Allowlist & Denylist Enforcement');
+    lines.push('# Web Filter Allowlist, Category DB & Denylist Enforcement');
     const allow = webPolicy.allowList.map((d) => sanitizeAclDomain(`.${d}`)).filter(Boolean);
     const deny = webPolicy.denyList.map((d) => sanitizeAclDomain(`.${d}`)).filter(Boolean);
     if (allow.length > 0) {
       lines.push(`acl web_allow_domains dstdomain ${allow.join(' ')}`);
-      lines.push('http_access allow web_allow_domains');
+      lines.push('http_access allow localnet web_allow_domains');
     }
     if (deny.length > 0) {
       lines.push(`acl web_deny_domains dstdomain ${deny.join(' ')}`);
       lines.push('http_access deny web_deny_domains');
     }
-    lines.push('');
-  }
-
-  if (blockedApps.length > 0) {
-    lines.push('# L7 Application Control — Blocked Signatures');
-    for (const app of blockedApps) {
-      const slug = app.application.toLowerCase().replace(/[^a-z0-9]/g, '');
-      const domains = APP_SIGNATURE_DOMAINS[slug] || [`.${slug}.com`];
-      lines.push(`acl app_block_${slug} dstdomain ${domains.join(' ')}`);
-      lines.push(`http_access deny app_block_${slug}`);
+    for (const cat of webPolicy.blockedCategories) {
+      const slug = slugifyCategory(cat);
+      if (slug) {
+        lines.push(`acl web_cat_${slug} dstdomain "/etc/squid/categories/${slug}.domains"`);
+        lines.push(`http_access deny localnet web_cat_${slug}`);
+      }
+    }
+    if (webPolicy.inspectionScope === 'FULL_URL_PATH') {
+      lines.push('acl dangerous_url_ext urlpath_regex -i \\.(exe|scr|bat|ps1|vbs)$');
+      lines.push('http_access deny localnet dangerous_url_ext');
     }
     lines.push('');
   }
 
-  if (throttledApps.length > 0) {
-    lines.push('# L7 Application Control — Bandwidth Throttling (delay_pools)');
-    lines.push(`delay_pools ${throttledApps.length}`);
-    throttledApps.forEach((app, idx) => {
-      const poolNum = idx + 1;
-      const slug = app.application.toLowerCase().replace(/[^a-z0-9]/g, '');
-      const domains = APP_SIGNATURE_DOMAINS[slug] || [`.${slug}.com`];
-      const bytesPerSec = Math.max(125000, Math.round((app.bandwidthLimitMbps || 10) * 125000));
-      lines.push(`acl app_throttle_${slug} dstdomain ${domains.join(' ')}`);
-      lines.push(`delay_class ${poolNum} 1`);
-      lines.push(`delay_parameters ${poolNum} ${bytesPerSec}/${bytesPerSec * 2}`);
-      lines.push(`delay_access ${poolNum} allow app_throttle_${slug}`);
-      lines.push(`delay_access ${poolNum} deny all`);
-    });
+  // Real ClamAV ICAP Proxy Integration (via c-icap + squidclamav)
+  if (state.antivirus.scanHttpDownloads) {
+    lines.push('# Real ClamAV ICAP File Scanning Pipeline (c-icap + squidclamav)');
+    lines.push('icap_enable on');
+    lines.push('icap_send_client_ip on');
+    lines.push('icap_send_client_username on');
+    lines.push('icap_client_username_header X-Authenticated-User');
+    lines.push('icap_preview_enable on');
+    lines.push('icap_preview_size 1024');
+    lines.push('icap_service service_avi_req reqmod_precache icap://127.0.0.1:1344/squidclamav bypass=0');
+    lines.push('icap_service service_avi_resp respmod_precache icap://127.0.0.1:1344/squidclamav bypass=0');
+    lines.push('adaptation_access service_avi_req allow localnet');
+    lines.push('adaptation_access service_avi_resp allow localnet');
+    lines.push('');
+  } else {
+    lines.push('# ClamAV HTTP ICAP download scanning disabled');
+    lines.push('icap_enable off');
     lines.push('');
   }
 
-  lines.push('acl localnet src 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16');
   lines.push('http_access allow localnet');
   lines.push('http_access deny all');
   return lines.join('\n');
@@ -363,14 +414,20 @@ export function compileAllServiceConfigs(state: SecureGateState): CompiledServic
     frrConf: compileFrrConfig(state),
     keaDhcp4Conf: compileKeaDhcp4Config(state),
     unboundConf: compileUnboundConfig(state),
+    rpzZones: compileUnboundRpzZones(state),
     suricataYaml: compileSuricataConfig(state),
+    suricataDefaults: compileSuricataDefaults(state),
     suricataCustomRules: compileSuricataCustomRules(state),
     clamavConf: compileClamavConfig(state),
+    cicapConf: compileCicapConfig(state),
+    squidClamavConf: compileSquidClamavConfig(state),
     tlsInspectionConf: compileTlsInspectionPolicyConfig(state),
     squidTlsAppConf: compileSquidTlsAppConfig(state),
+    webCategoryFiles: compileWebCategoryFiles(state),
     swanctlConf: compileSwanctlConfig(state),
     openVpnConf: compileOpenVpnServerConfig(state),
     wireguardConf: compileWireguardConfig(state),
     keepalivedConf: compileKeepalivedConfig(state),
+    interfacesCfg: compilePersistentInterfacesConfig(state),
   };
 }

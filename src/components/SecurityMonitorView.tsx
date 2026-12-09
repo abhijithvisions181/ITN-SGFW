@@ -55,6 +55,17 @@ export function SecurityMonitorView({ mode, state, onStateUpdated }: SecurityMon
 
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; msg: string } | null>(null);
+  const [avHealth, setAvHealth] = useState<{
+    operational: boolean;
+    socketPath: string;
+    daemonVersion: string | null;
+    icapConfigured: boolean;
+    detail: string;
+  } | null>(null);
+  const [dpiSni, setDpiSni] = useState('r3---sn-video.googlevideo.com');
+  const [dpiHex, setDpiHex] = useState('');
+  const [dpiPort, setDpiPort] = useState('443');
+  const [dpiResult, setDpiResult] = useState<Awaited<ReturnType<typeof api.inspectAppFlow>>['classification'] | null>(null);
 
   // Monitor & Logs state
   const [monitorTab, setMonitorTab] = useState<MonitorTab>('connections');
@@ -94,6 +105,12 @@ export function SecurityMonitorView({ mode, state, onStateUpdated }: SecurityMon
             tlsInspectionConf: cfg.tlsInspectionConf,
           }),
         )
+        .catch(() => {});
+    }
+    if (mode === 'protect' && protectTab === 'tls_av') {
+      api
+        .getAntivirusStatus()
+        .then((res) => setAvHealth(res.health))
         .catch(() => {});
     }
   }, [mode, protectTab, state.appliance.activeRevisionNumber]);
@@ -758,7 +775,20 @@ export function SecurityMonitorView({ mode, state, onStateUpdated }: SecurityMon
           <div className="bg-[#0D1322] border border-slate-800 rounded-lg p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-sm font-semibold text-white">Web Category & Domain Filtering</h3>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  disabled={busy}
+                  onClick={() =>
+                    runMutation(
+                      () => api.updateWebCategoryDb(),
+                      'Synchronized URL Category & Reputation Database feed.',
+                    )
+                  }
+                  className="px-2.5 py-1 rounded border border-slate-700 bg-[#070B14] hover:border-blue-500 font-mono text-[11px] text-blue-300 inline-flex items-center gap-1"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  <span>Update Category DB</span>
+                </button>
                 <button
                   disabled={busy}
                   onClick={() =>
@@ -964,8 +994,8 @@ export function SecurityMonitorView({ mode, state, onStateUpdated }: SecurityMon
             </button>
           </form>
 
-          <div className="lg:col-span-2 bg-[#0D1322] border border-slate-800 rounded-lg p-5 space-y-3">
-            <h3 className="text-sm font-semibold text-white">L7 Application Control Policies (DPI / SNI)</h3>
+          <div className="lg:col-span-2 bg-[#0D1322] border border-slate-800 rounded-lg p-5 space-y-4">
+            <h3 className="text-sm font-semibold text-white">L7 Application Control Policies (Suricata DPI / TLS SNI / tc HTB)</h3>
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
                 <thead className="border-b border-slate-800 text-slate-400">
@@ -1043,6 +1073,66 @@ export function SecurityMonitorView({ mode, state, onStateUpdated }: SecurityMon
                   ))}
                 </tbody>
               </table>
+            </div>
+
+            <div className="pt-4 border-t border-slate-800 space-y-2.5">
+              <div className="text-xs font-semibold text-white">Live DPI Signature &amp; Metadata Classifier Probe</div>
+              <div className="grid grid-cols-1 sm:grid-cols-4 gap-2 text-xs">
+                <input
+                  type="text"
+                  value={dpiSni}
+                  onChange={(e) => setDpiSni(e.target.value)}
+                  placeholder="TLS SNI (optional)"
+                  className="px-2.5 py-1.5 bg-[#070B14] border border-slate-700 rounded font-mono text-white"
+                />
+                <input
+                  type="text"
+                  value={dpiHex}
+                  onChange={(e) => setDpiHex(e.target.value)}
+                  placeholder="Payload Hex (e.g. 13426974546f7272656e74)"
+                  className="px-2.5 py-1.5 bg-[#070B14] border border-slate-700 rounded font-mono text-white"
+                />
+                <input
+                  type="number"
+                  value={dpiPort}
+                  onChange={(e) => setDpiPort(e.target.value)}
+                  placeholder="Dst Port"
+                  className="px-2.5 py-1.5 bg-[#070B14] border border-slate-700 rounded font-mono text-white"
+                />
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={async () => {
+                    try {
+                      const res = await api.inspectAppFlow({
+                        protocol: 'TCP',
+                        dstPort: Number(dpiPort || 443),
+                        tlsSni: dpiSni.trim() || undefined,
+                        payloadHex: dpiHex.trim() || undefined,
+                      });
+                      setDpiResult(res.classification);
+                    } catch (err) {
+                      setFeedback({ type: 'err', msg: err instanceof Error ? err.message : 'DPI inspect failed' });
+                    }
+                  }}
+                  className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-white rounded font-medium"
+                >
+                  Inspect Flow
+                </button>
+              </div>
+              {dpiResult && (
+                <div className="p-3 bg-[#070B14] border border-slate-800 rounded text-xs space-y-1">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold text-white">
+                      {dpiResult.application} <span className="text-slate-400">({dpiResult.category})</span>
+                    </span>
+                    <span className={`font-mono ${dpiResult.confidence === 'UNCLASSIFIED' ? 'text-amber-400' : 'text-blue-400'}`}>
+                      {dpiResult.confidence} · Policy: {dpiResult.policyAction}
+                    </span>
+                  </div>
+                  <div className="text-slate-400">{dpiResult.classificationReason}</div>
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -1239,8 +1329,45 @@ export function SecurityMonitorView({ mode, state, onStateUpdated }: SecurityMon
               </div>
             </div>
 
-            <div className="text-xs text-slate-500 font-mono">
-              Last Signature Sync: {new Date(state.antivirus.lastSignatureUpdate).toLocaleString()}
+            <div className="pt-3 border-t border-slate-800 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-mono text-slate-400">
+                  Last Sync: {new Date(state.antivirus.lastSignatureUpdate).toLocaleString()}
+                </span>
+                <span className={`font-mono ${avHealth?.operational ? 'text-emerald-400' : 'text-amber-400'}`}>
+                  {avHealth?.operational ? 'CLAMD + ICAP OPERATIONAL' : 'CLAMD SOCKET OFFLINE'}
+                </span>
+              </div>
+              {avHealth && (
+                <div className="text-[11px] text-slate-400 font-mono">
+                  {avHealth.detail} ({avHealth.socketPath})
+                </div>
+              )}
+              <div className="flex flex-wrap gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={async () => {
+                    setBusy(true);
+                    try {
+                      const st = await api.getAntivirusStatus();
+                      setAvHealth(st.health);
+                      const res = await api.scanAntivirusSample('eicar');
+                      setFeedback({
+                        type: res.scanResult.executed ? 'ok' : 'err',
+                        msg: res.scanResult.detail,
+                      });
+                    } catch (err) {
+                      setFeedback({ type: 'err', msg: err instanceof Error ? err.message : 'ClamAV check failed' });
+                    } finally {
+                      setBusy(false);
+                    }
+                  }}
+                  className="px-3 py-1.5 bg-[#070B14] border border-slate-700 hover:border-blue-500 rounded text-xs text-slate-200"
+                >
+                  Verify Live clamd INSTREAM Scan
+                </button>
+              </div>
             </div>
           </div>
         </div>

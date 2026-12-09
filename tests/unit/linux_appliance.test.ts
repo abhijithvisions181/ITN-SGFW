@@ -15,18 +15,20 @@ import {
   syncStateToLinuxAppliance,
 } from '../../management/configd/linux_applier.ts';
 
-test('compileSquidTlsAppConfig compiles TLS exclusions, web ACLs, L7 app blocks, and throttling', () => {
+test('compileSquidTlsAppConfig compiles TLS exclusions, upstream cert validation, web category files, and C-ICAP ClamAV scanning without delay_pools', () => {
   const state = structuredClone(configStore.getState());
   state.tlsInspection.enabled = true;
   const squidConf = compileSquidTlsAppConfig(state);
 
   assert.match(squidConf, /https_port 3129 intercept ssl-bump/);
   assert.match(squidConf, /ssl_bump splice tls_bypass_domains/);
+  assert.match(squidConf, /sslproxy_cert_error deny all/);
   assert.match(squidConf, /acl web_allow_domains dstdomain/);
   assert.match(squidConf, /acl web_deny_domains dstdomain/);
-  assert.match(squidConf, /acl app_block_bittorrent dstdomain/);
-  assert.match(squidConf, /delay_pools 1/);
-  assert.match(squidConf, /delay_access 1 allow app_throttle_youtube/);
+  assert.match(squidConf, /acl web_cat_.*dstdomain "\/etc\/squid\/categories\//);
+  assert.match(squidConf, /icap_enable on/);
+  assert.match(squidConf, /icap:\/\/127\.0\.0\.1:1344\/squidclamav/);
+  assert.doesNotMatch(squidConf, /^delay_pools\s/m);
 });
 
 test('parseProcNetConntrack extracts active kernel conntrack sessions cleanly', () => {

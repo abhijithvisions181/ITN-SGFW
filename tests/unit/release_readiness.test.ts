@@ -18,7 +18,12 @@ test('evaluates release readiness gates as READY_FOR_RELEASE on hardened default
   assert.equal(report.product, 'ITN SecureGate OS');
   assert.equal(report.vendor, 'INTERTECHNEEDS');
   assert.equal(report.summary.failCount, 0);
-  assert.equal(report.overallStatus, 'READY_FOR_RELEASE');
+  const ipsCheck = report.checks.find((c) => c.id === 'rel-ips-mode');
+  assert.ok(ipsCheck);
+  assert.equal(
+    report.overallStatus,
+    ipsCheck.status === 'PASS' ? 'READY_FOR_RELEASE' : 'WARNINGS_PRESENT',
+  );
   assert.ok(report.checks.some((c) => c.id === 'rel-os-artifacts' && c.status === 'PASS'));
   assert.ok(report.checks.some((c) => c.id === 'rel-nft-failclosed' && c.status === 'PASS'));
   assert.ok(report.checks.some((c) => c.id === 'rel-wan-lockdown' && c.status === 'PASS'));

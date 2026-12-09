@@ -1,26 +1,16 @@
 import React, { useState } from 'react';
 import { Lock, KeyRound, AlertCircle } from 'lucide-react';
 import { api, setAuthToken, type AuthStatusResponse, type AuthUser } from '../api/client';
-import type { AdminRole } from '../../engine/types';
 
 interface AuthPortalProps {
   authStatus: AuthStatusResponse;
   onAuthenticated: (user: AuthUser) => void;
 }
 
-const ROLES: AdminRole[] = [
-  'Super Administrator',
-  'Administrator',
-  'Network Administrator',
-  'Security Administrator',
-  'Read-only Auditor',
-];
-
 export function AuthPortal({ authStatus, onAuthenticated }: AuthPortalProps) {
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [username, setUsername] = useState('superadmin');
-  const [selectedRole, setSelectedRole] = useState<AdminRole>('Super Administrator');
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
@@ -44,7 +34,7 @@ export function AuthPortal({ authStatus, onAuthenticated }: AuthPortalProps) {
     setError(null);
     setLoading(true);
     try {
-      const res = await api.login(username, password, selectedRole);
+      const res = await api.login(username, password);
       setAuthToken(res.token);
       onAuthenticated(res.user);
     } catch (err) {
@@ -131,28 +121,19 @@ export function AuthPortal({ authStatus, onAuthenticated }: AuthPortalProps) {
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-slate-300 mb-1.5">RBAC Session Role</label>
-              <select
-                value={selectedRole}
-                onChange={(e) => setSelectedRole(e.target.value as AdminRole)}
-                className="w-full px-3 py-2 bg-[#070B14] border border-slate-700 rounded-md text-sm text-white focus:outline-none focus:border-blue-500"
-              >
-                {ROLES.map((r) => (
-                  <option key={r} value={r}>{r}</option>
-                ))}
-              </select>
-            </div>
-
-            <div>
               <label className="block text-xs font-medium text-slate-300 mb-1.5">Passphrase</label>
               <input
                 type="password"
                 required
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder="Enter administrator passphrase"
+                placeholder="Enter account passphrase"
                 className="w-full px-3 py-2 bg-[#070B14] border border-slate-700 rounded-md text-sm text-white focus:outline-none focus:border-blue-500"
               />
+            </div>
+
+            <div className="text-[11px] text-slate-400">
+              Account identity and RBAC role are authenticated server-side using independent per-account scrypt hashes.
             </div>
 
             {error && (
@@ -174,7 +155,7 @@ export function AuthPortal({ authStatus, onAuthenticated }: AuthPortalProps) {
         )}
 
         <div className="mt-6 pt-5 border-t border-slate-800/80 flex items-center justify-between text-xs text-slate-500">
-          <span>Management Port 4444</span>
+          <span>{authStatus.httpsActive ? `HTTPS Port ${authStatus.managementPort ?? 4444}` : `Appliance Target HTTPS:${authStatus.managementPort ?? 4444}`}</span>
           <span>WAN Inbound Fail-Closed</span>
         </div>
       </div>

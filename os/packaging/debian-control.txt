@@ -7,9 +7,9 @@ Section: net
 Priority: required
 Architecture: amd64
 Maintainer: INTERTECHNEEDS <engineering@intertechneeds.local>
-Depends: nftables, conntrack, iproute2, suricata, frr, strongswan, openvpn, wireguard-tools, unbound, kea-dhcp4-server, squid-openssl, clamav-daemon, keepalived, openssl, nodejs
+Depends: nftables, conntrack, iproute2, suricata, suricata-update, frr, strongswan, openvpn, wireguard-tools, unbound, kea-dhcp4-server, squid-openssl, c-icap, squidclamav, clamav-daemon, keepalived, openssl, nodejs (>= 22), libcap2-bin
 Description: ITN SecureGate OS Core Firewall Daemon, Management API, and Service Watchdogs
- Installs securegate-configd, management plane API, Squid TLS/App inspection, and systemd recovery units.
+ Installs securegate-configd, management plane API (HTTPS :4444), Squid TLS/ICAP AV inspection, and systemd units.
 
 --- /etc/systemd/system/securegate-configd.service ---
 [Unit]
@@ -19,10 +19,12 @@ Before=network.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/securegate-configd --socket /run/securegate/configd.sock
+ExecStart=/usr/local/bin/securegate-configd --socket /run/securegate/configd.sock --group securegate-ctrl
+RuntimeDirectory=securegate
+RuntimeDirectoryMode=0750
 Restart=always
 RestartSec=2
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_OVERRIDE CAP_SYS_MODULE
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_OVERRIDE CAP_SYS_MODULE CAP_CHOWN CAP_FOWNER
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
 
 [Install]
@@ -30,22 +32,31 @@ WantedBy=multi-user.target
 
 --- /etc/systemd/system/securegate-api.service ---
 [Unit]
-Description=ITN SecureGate OS Management Plane API (Port 3000 / 4444)
+Description=ITN SecureGate OS Management Plane API & HTTPS Console (Port 4444)
 After=network-online.target securegate-configd.service
 Wants=network-online.target
 Requires=securegate-configd.service
 
 [Service]
 Type=simple
+User=securegate-api
+Group=securegate-ctrl
 WorkingDirectory=/opt/securegate/management
-ExecStart=/usr/bin/npx tsx server.ts
+ExecStart=/usr/bin/node server.ts
+EnvironmentFile=-/etc/securegate/session.env
 Environment=NODE_ENV=production
 Environment=SECUREGATE_HARDWARE_AUTOSCAN=1
+Environment=SECUREGATE_HTTPS_PORT=4444
+Environment=SECUREGATE_ENABLE_HTTPS=1
+Environment=SECUREGATE_REQUIRE_HTTPS=1
 Restart=always
 RestartSec=3
 StartLimitIntervalSec=60
 StartLimitBurst=5
 NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/securegate/management/data /var/log/securegate
 
 [Install]
 WantedBy=multi-user.target
@@ -53,7 +64,7 @@ WantedBy=multi-user.target
 --- /etc/systemd/system/securegate-watchdog.service ---
 [Unit]
 Description=ITN SecureGate OS Core Engine Watchdog & Fail-Safe Monitor
-After=securegate-configd.service nftables.service suricata.service squid.service
+After=securegate-configd.service nftables.service suricata.service squid.service c-icap.service
 
 [Service]
 Type=simple
