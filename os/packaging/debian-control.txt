@@ -7,32 +7,45 @@ Section: net
 Priority: required
 Architecture: amd64
 Maintainer: INTERTECHNEEDS <engineering@intertechneeds.local>
-Depends: nftables, conntrack, iproute2, suricata, frr, strongswan, openvpn, unbound, kea-dhcp4-server, clamav, keepalived, openssl
+Depends: nftables, conntrack, iproute2, suricata, frr, strongswan, openvpn, wireguard-tools, unbound, kea-dhcp4-server, squid-openssl, clamav-daemon, keepalived, openssl, nodejs
 Description: ITN SecureGate OS Core Firewall Daemon, Management API, and Service Watchdogs
- Installs securegate-configd, management plane API, and systemd recovery units.
+ Installs securegate-configd, management plane API, Squid TLS/App inspection, and systemd recovery units.
+
+--- /etc/systemd/system/securegate-configd.service ---
+[Unit]
+Description=ITN SecureGate OS Configuration & Firewall Daemon
+After=network-pre.target
+Before=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/securegate-configd --socket /run/securegate/configd.sock
+Restart=always
+RestartSec=2
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_OVERRIDE CAP_SYS_MODULE
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
+
+[Install]
+WantedBy=multi-user.target
 
 --- /etc/systemd/system/securegate-api.service ---
 [Unit]
-Description=ITN SecureGate OS Management Plane API (Port 4444)
+Description=ITN SecureGate OS Management Plane API (Port 3000 / 4444)
 After=network-online.target securegate-configd.service
 Wants=network-online.target
 Requires=securegate-configd.service
 
 [Service]
 Type=simple
-User=securegate-api
-Group=securegate-api
 WorkingDirectory=/opt/securegate/management
-ExecStart=/usr/bin/node /opt/securegate/management/server.ts
+ExecStart=/usr/bin/npx tsx server.ts
 Environment=NODE_ENV=production
+Environment=SECUREGATE_HARDWARE_AUTOSCAN=1
 Restart=always
 RestartSec=3
 StartLimitIntervalSec=60
 StartLimitBurst=5
 NoNewPrivileges=true
-ProtectSystem=strict
-ProtectHome=true
-ReadWritePaths=/var/lib/securegate /var/log/securegate
 
 [Install]
 WantedBy=multi-user.target
@@ -40,7 +53,7 @@ WantedBy=multi-user.target
 --- /etc/systemd/system/securegate-watchdog.service ---
 [Unit]
 Description=ITN SecureGate OS Core Engine Watchdog & Fail-Safe Monitor
-After=securegate-configd.service nftables.service suricata.service
+After=securegate-configd.service nftables.service suricata.service squid.service
 
 [Service]
 Type=simple

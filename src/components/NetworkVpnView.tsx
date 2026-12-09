@@ -687,7 +687,35 @@ export function NetworkVpnView({ mode, state, onStateUpdated }: NetworkVpnViewPr
               </button>
             </form>
 
-            <div className="lg:col-span-3 bg-[#0D1322] border border-slate-800 rounded-lg overflow-x-auto">
+            <div className="lg:col-span-3 bg-[#0D1322] border border-slate-800 rounded-lg overflow-hidden">
+              <div className="px-4 py-3 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-[#0A0F1C]">
+                <div>
+                  <h3 className="text-sm font-semibold text-white">Physical &amp; Logical Network Interfaces</h3>
+                  <p className="text-[11px] text-slate-400">Detected from Linux /sys/class/net PCI bus &amp; 802.1Q / LACP configuration</p>
+                </div>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={async () => {
+                    setBusy(true);
+                    setFeedback(null);
+                    try {
+                      const res = await api.rescanHardwareNics();
+                      await onStateUpdated();
+                      setFeedback({ type: 'ok', msg: res.message });
+                    } catch (err) {
+                      setFeedback({ type: 'err', msg: err instanceof Error ? err.message : 'Hardware rescan failed' });
+                    } finally {
+                      setBusy(false);
+                    }
+                  }}
+                  className="px-3 py-1.5 bg-[#070B14] border border-slate-700 hover:border-blue-500 text-slate-200 text-xs font-medium rounded-md inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                >
+                  <RefreshCw className="w-3.5 h-3.5 text-blue-400" />
+                  <span>Rescan Hardware NICs</span>
+                </button>
+              </div>
+              <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
                 <thead className="border-b border-slate-800 text-slate-400 bg-[#0A0F1C]">
                   <tr>
@@ -737,6 +765,7 @@ export function NetworkVpnView({ mode, state, onStateUpdated }: NetworkVpnViewPr
                   ))}
                 </tbody>
               </table>
+              </div>
             </div>
           </div>
 

@@ -9,7 +9,6 @@ import {
   LogOut,
   Network,
   ServerCog,
-  Shield,
   ShieldCheck,
   Terminal,
   X,
@@ -131,14 +130,13 @@ export default function App() {
       {/* Left Navigation Rail (Sophos SFOS-inspired structured enterprise sidebar) */}
       <aside className="w-64 shrink-0 bg-[#0A101E] border-r border-slate-800/90 flex flex-col justify-between">
         <div>
-          <div className="px-5 py-4 border-b border-slate-800/80 flex items-center gap-3">
-            <div className="w-8 h-8 rounded-md bg-blue-600/20 border border-blue-500/40 flex items-center justify-center text-blue-400 shrink-0">
-              <Shield className="w-4 h-4" />
-            </div>
-            <div className="min-w-0">
-              <div className="text-sm font-semibold text-white truncate">ITN SecureGate OS</div>
-              <div className="text-[11px] text-slate-500 truncate">INTERTECHNEEDS NGFW</div>
-            </div>
+          <div className="px-4 py-3.5 border-b border-slate-800/80 flex items-center">
+            <img
+              src="/assets/aistudio/ITN_SecureGate_Firewall_Logo_de5dd06d.png"
+              alt="ITN SecureGate Next Generation Firewall"
+              referrerPolicy="no-referrer"
+              className="h-11 w-full object-contain object-left"
+            />
           </div>
 
           <nav className="p-3 space-y-5">

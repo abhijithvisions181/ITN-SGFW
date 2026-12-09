@@ -18,6 +18,7 @@ export interface CompiledServiceConfigs {
   suricataCustomRules: string;
   clamavConf: string;
   tlsInspectionConf: string;
+  squidTlsAppConf: string;
   swanctlConf: string;
   openVpnConf: string;
   wireguardConf: string;
@@ -263,6 +264,100 @@ export function compileKeepalivedConfig(state: SecureGateState): string {
   ].join('\n');
 }
 
+const APP_SIGNATURE_DOMAINS: Record<string, string[]> = {
+  youtube: ['.youtube.com', '.googlevideo.com', '.ytimg.com'],
+  telegram: ['.telegram.org', '.t.me', '.telegram.me'],
+  bittorrent: ['.bittorrent.com', '.utorrent.com'],
+  tiktok: ['.tiktok.com', '.tiktokcdn.com', '.musical.ly'],
+  netflix: ['.netflix.com', '.nflxvideo.net'],
+  whatsapp: ['.whatsapp.com', '.whatsapp.net'],
+  zoom: ['.zoom.us'],
+  slack: ['.slack.com'],
+  steam: ['.steampowered.com', '.steamcontent.com'],
+};
+
+function sanitizeAclDomain(raw: string): string {
+  return raw.replace(/[^a-zA-Z0-9*.-]/g, '').toLowerCase();
+}
+
+export function compileSquidTlsAppConfig(state: SecureGateState): string {
+  const webPolicy = state.webFilterPolicies[0];
+  const tls = state.tlsInspection;
+  const blockedApps = state.appControlRules.filter((r) => r.enabled && r.action === 'BLOCK');
+  const throttledApps = state.appControlRules.filter((r) => r.enabled && r.action === 'THROTTLE');
+
+  const lines = [
+    `# ITN SecureGate OS — Squid Transparent TLS Inspection, Web Filter & L7 App Shaper (${state.appliance.hostname})`,
+    '# Target: /etc/squid/conf.d/securegate-tls-app.conf',
+    'http_port 3128',
+    tls.enabled
+      ? 'https_port 3129 intercept ssl-bump cert=/etc/securegate/certs/tls-ca.crt key=/etc/securegate/certs/tls-ca.key generate-host-certificates=on dynamic_cert_mem_cache_size=16MB'
+      : '# TLS Deep Inspection disabled (SNI peek/splice metadata mode only)',
+    'sslcrtd_program /usr/lib/squid/security_file_certgen -s /var/spool/squid/ssl_db -M 16MB',
+    '',
+    '# Certificate-Pinning & Exclusion Splice List',
+  ];
+
+  const excluded = tls.excludedDomains.map((d) => sanitizeAclDomain(d.replace(/^\*\./, '.'))).filter(Boolean);
+  if (excluded.length > 0) {
+    lines.push(`acl tls_bypass_domains ssl::server_name ${excluded.join(' ')}`);
+    lines.push('ssl_bump peek step1 all');
+    lines.push('ssl_bump splice tls_bypass_domains');
+  } else {
+    lines.push('ssl_bump peek step1 all');
+  }
+  lines.push(tls.enabled ? 'ssl_bump bump all' : 'ssl_bump splice all');
+  lines.push('');
+
+  if (webPolicy?.enabled) {
+    lines.push('# Web Filter Allowlist & Denylist Enforcement');
+    const allow = webPolicy.allowList.map((d) => sanitizeAclDomain(`.${d}`)).filter(Boolean);
+    const deny = webPolicy.denyList.map((d) => sanitizeAclDomain(`.${d}`)).filter(Boolean);
+    if (allow.length > 0) {
+      lines.push(`acl web_allow_domains dstdomain ${allow.join(' ')}`);
+      lines.push('http_access allow web_allow_domains');
+    }
+    if (deny.length > 0) {
+      lines.push(`acl web_deny_domains dstdomain ${deny.join(' ')}`);
+      lines.push('http_access deny web_deny_domains');
+    }
+    lines.push('');
+  }
+
+  if (blockedApps.length > 0) {
+    lines.push('# L7 Application Control — Blocked Signatures');
+    for (const app of blockedApps) {
+      const slug = app.application.toLowerCase().replace(/[^a-z0-9]/g, '');
+      const domains = APP_SIGNATURE_DOMAINS[slug] || [`.${slug}.com`];
+      lines.push(`acl app_block_${slug} dstdomain ${domains.join(' ')}`);
+      lines.push(`http_access deny app_block_${slug}`);
+    }
+    lines.push('');
+  }
+
+  if (throttledApps.length > 0) {
+    lines.push('# L7 Application Control — Bandwidth Throttling (delay_pools)');
+    lines.push(`delay_pools ${throttledApps.length}`);
+    throttledApps.forEach((app, idx) => {
+      const poolNum = idx + 1;
+      const slug = app.application.toLowerCase().replace(/[^a-z0-9]/g, '');
+      const domains = APP_SIGNATURE_DOMAINS[slug] || [`.${slug}.com`];
+      const bytesPerSec = Math.max(125000, Math.round((app.bandwidthLimitMbps || 10) * 125000));
+      lines.push(`acl app_throttle_${slug} dstdomain ${domains.join(' ')}`);
+      lines.push(`delay_class ${poolNum} 1`);
+      lines.push(`delay_parameters ${poolNum} ${bytesPerSec}/${bytesPerSec * 2}`);
+      lines.push(`delay_access ${poolNum} allow app_throttle_${slug}`);
+      lines.push(`delay_access ${poolNum} deny all`);
+    });
+    lines.push('');
+  }
+
+  lines.push('acl localnet src 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16');
+  lines.push('http_access allow localnet');
+  lines.push('http_access deny all');
+  return lines.join('\n');
+}
+
 export function compileAllServiceConfigs(state: SecureGateState): CompiledServiceConfigs {
   return {
     frrConf: compileFrrConfig(state),
@@ -272,6 +367,7 @@ export function compileAllServiceConfigs(state: SecureGateState): CompiledServic
     suricataCustomRules: compileSuricataCustomRules(state),
     clamavConf: compileClamavConfig(state),
     tlsInspectionConf: compileTlsInspectionPolicyConfig(state),
+    squidTlsAppConf: compileSquidTlsAppConfig(state),
     swanctlConf: compileSwanctlConfig(state),
     openVpnConf: compileOpenVpnServerConfig(state),
     wireguardConf: compileWireguardConfig(state),

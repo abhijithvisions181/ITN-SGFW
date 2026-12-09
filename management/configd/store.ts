@@ -11,6 +11,7 @@ import type {
   SecureGateState,
 } from '../../engine/types.ts';
 import { compileNftablesRuleset } from '../../engine/firewall/nftables_compiler.ts';
+import { syncStateToLinuxAppliance } from './linux_applier.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const STATE_FILE = path.join(DATA_DIR, 'securegate-state.json');
@@ -415,6 +416,7 @@ export class ConfigStore {
       this.envelope.state = draft;
       this.envelope.snapshots[revId] = JSON.stringify(draft);
       this.persistAtomic();
+      void syncStateToLinuxAppliance(draft, actor);
 
       return { revision, state: draft };
     } catch (err) {
@@ -446,6 +448,7 @@ export class ConfigStore {
     restored.auditLogs = [audit, ...this.envelope.state.auditLogs].slice(0, 200);
     this.envelope.state = restored;
     this.persistAtomic();
+    void syncStateToLinuxAppliance(restored, actor);
     return restored;
   }
 
@@ -577,6 +580,7 @@ export class ConfigStore {
     restoredState.auditLogs = [audit, ...(restoredState.auditLogs || [])].slice(0, 200);
     this.envelope.state = restoredState;
     this.persistAtomic();
+    void syncStateToLinuxAppliance(restoredState, actor);
     return restoredState;
   }
 }

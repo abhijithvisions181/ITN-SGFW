@@ -21,9 +21,21 @@ export interface AuthUser {
   role: AdminRole;
 }
 
+export interface ApplianceSyncStatus {
+  mode: 'configd-socket' | 'staging-dir' | 'preview-compiled';
+  success: boolean;
+  revisionNumber: number;
+  nftSha256: string;
+  syncedAt: string;
+  appliedTargets: string[];
+  warnings: string[];
+  message: string;
+}
+
 export interface SystemOverviewResponse {
   runtimeMode: 'linux-appliance' | 'development-simulation';
   runtimeNotice: string;
+  applianceSync?: ApplianceSyncStatus;
   hostTelemetry: {
     cpuPercent: number;
     memoryPercent: number;
@@ -191,11 +203,21 @@ export const api = {
       suricataCustomRules: string;
       clamavConf: string;
       tlsInspectionConf: string;
+      squidTlsAppConf: string;
       swanctlConf: string;
       openVpnConf: string;
       wireguardConf: string;
       keepalivedConf: string;
     }>('/api/v1/system/service-configs'),
+  applyOsConfigs: () =>
+    apiRequest<{ syncStatus: ApplianceSyncStatus; state: SecureGateState }>('/api/v1/system/apply-os', {
+      method: 'POST',
+    }),
+  rescanHardwareNics: () =>
+    apiRequest<{ simulated: boolean; discoveredCount: number; message: string; state: SecureGateState }>(
+      '/api/v1/network/rescan-hardware',
+      { method: 'POST' },
+    ),
   updateHaConfig: (payload: {
     mode?: 'STANDALONE' | 'ACTIVE_PASSIVE';
     virtualRouterId?: number;

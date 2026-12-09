@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Lock, Shield, KeyRound, AlertCircle } from 'lucide-react';
+import { Lock, KeyRound, AlertCircle } from 'lucide-react';
 import { api, setAuthToken, type AuthStatusResponse, type AuthUser } from '../api/client';
 import type { AdminRole } from '../../engine/types';
 
@@ -57,14 +57,16 @@ export function AuthPortal({ authStatus, onAuthenticated }: AuthPortalProps) {
   return (
     <div className="min-h-screen bg-[#070B14] flex items-center justify-center p-6">
       <div className="w-full max-w-md bg-[#0D1322] border border-slate-800 rounded-lg p-8">
-        <div className="flex items-center gap-3 mb-6">
-          <div className="w-10 h-10 rounded-lg bg-blue-600/15 border border-blue-500/30 flex items-center justify-center text-blue-400">
-            <Shield className="w-5 h-5" />
-          </div>
-          <div>
-            <h1 className="text-lg font-semibold text-white tracking-tight">ITN SecureGate OS</h1>
-            <p className="text-xs text-slate-400">INTERTECHNEEDS · Next-Generation Firewall</p>
-          </div>
+        <div className="mb-6 pb-5 border-b border-slate-800/80 space-y-2">
+          <img
+            src="/assets/aistudio/ITN_SecureGate_Firewall_Logo_de5dd06d.png"
+            alt="ITN SecureGate Next Generation Firewall"
+            referrerPolicy="no-referrer"
+            className="h-14 w-auto max-w-full object-contain object-left"
+          />
+          <p className="text-xs text-slate-400">
+            INTERTECHNEEDS · Appliance Control Plane
+          </p>
         </div>
 
         {authStatus.requiresSetup ? (

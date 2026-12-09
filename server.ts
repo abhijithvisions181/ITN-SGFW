@@ -41,6 +41,17 @@ import { evaluateReleaseReadiness, generateReleaseManifest } from './services/re
 import { evaluateSecurityPolicy, type SecurityEvaluationInput } from './security/security_engine.ts';
 import { traceFirewallPacket, type PacketTraceInput } from './engine/firewall/packet_tracer.ts';
 import { compileIproute2Script } from './engine/routing/iproute2_compiler.ts';
+import {
+  getLastApplianceSyncStatus,
+  syncStateToLinuxAppliance,
+} from './management/configd/linux_applier.ts';
+import {
+  mapDiscoveredNicsToInterfaces,
+  parseSysfsDiscoveredNics,
+  readLiveConntrackConnections,
+  readLiveSuricataEvents,
+  runAllowlistedHostDiagnostic,
+} from './management/configd/linux_telemetry.ts';
 import type { AdminRole, AiProviderPreference, FirewallRule, NatRule } from './engine/types.ts';
 
 const PORT = 3000;
@@ -198,15 +209,20 @@ app.get('/api/v1/system/overview', requireAuth, requirePermission('READ_ALL'), (
   const cpuCount = os.cpus().length || 1;
   const cpuPct = Math.min(99, Math.max(4, Math.round((loadAvg[0] / cpuCount) * 100)));
 
+  const hasConfigdSock = fs.existsSync(process.env.SECUREGATE_CONFIGD_SOCKET || '/run/securegate/configd.sock');
   const hasLinuxNft = fs.existsSync('/usr/sbin/nft') || fs.existsSync('/sbin/nft');
+  const liveConns = hasConfigdSock ? readLiveConntrackConnections(state) : null;
+  const liveEvents = hasConfigdSock ? readLiveSuricataEvents() : null;
+  const effectiveState = liveEvents ? { ...state, securityEvents: liveEvents } : state;
   const totalRxMbps = Number(state.interfaces.reduce((acc, i) => acc + i.rxMbps, 0).toFixed(1));
   const totalTxMbps = Number(state.interfaces.reduce((acc, i) => acc + i.txMbps, 0).toFixed(1));
 
   res.json({
     runtimeMode: hasLinuxNft ? 'linux-appliance' : 'development-simulation',
     runtimeNotice: hasLinuxNft
-      ? 'Connected to Linux Netfilter/nftables host.'
+      ? 'Connected to Linux Netfilter/nftables host and live sysfs/conntrack telemetry.'
       : 'Development Preview Mode: Firewall compilation, validation, snapshots, RBAC, and AI approvals run live on the backend; interface throughput & IPS packet counters are clearly marked simulated telemetry.',
+    applianceSync: getLastApplianceSyncStatus(),
     hostTelemetry: {
       cpuPercent: cpuPct,
       memoryPercent: usedMemPct,
@@ -217,12 +233,12 @@ app.get('/api/v1/system/overview', requireAuth, requirePermission('READ_ALL'), (
     throughputSummary: {
       rxMbps: totalRxMbps,
       txMbps: totalTxMbps,
-      activeConnections: 1842,
-      blockedThreats24h: state.securityEvents.filter((e) => e.actionTaken === 'BLOCKED' || e.actionTaken === 'DROPPED').length + 412,
+      activeConnections: liveConns ? liveConns.length : 1842,
+      blockedThreats24h: effectiveState.securityEvents.filter((e) => e.actionTaken === 'BLOCKED' || e.actionTaken === 'DROPPED').length + (liveEvents ? 0 : 412),
       activeVpnTunnels: state.ipsecTunnels.filter((t) => t.status === 'CONNECTED').length + state.openVpn.profiles.filter((p) => p.status === 'ACTIVE').length,
     },
     aiProviders: getAiProviderStatus(state.aiSettings?.preferredProvider, state.aiSettings?.customModel),
-    state,
+    state: effectiveState,
   });
 });
 
@@ -266,6 +282,59 @@ app.get('/api/v1/system/service-configs', requireAuth, requirePermission('READ_A
     nftablesConf: configStore.compileCurrentNftables(),
     iproute2Sh: compileIproute2Script(state),
     ...compileAllServiceConfigs(state),
+  });
+});
+
+app.post('/api/v1/system/apply-os', requireAuth, requirePermission('WRITE_SYSTEM'), async (req: AuthenticatedRequest, res) => {
+  const syncStatus = await syncStateToLinuxAppliance(configStore.getState(), req.session!.username);
+  configStore.recordAuditOnly({
+    actor: req.session!.username,
+    role: req.session!.role,
+    sourceIp: req.ip || 'unknown',
+    category: 'SYSTEM',
+    action: 'APPLY_OS_DAEMONS',
+    target: syncStatus.mode,
+    outcome: syncStatus.success ? 'SUCCESS' : 'DENIED',
+    details: syncStatus.message,
+  });
+  res.json({ syncStatus, state: configStore.getState() });
+});
+
+app.post('/api/v1/network/rescan-hardware', requireAuth, requirePermission('WRITE_NETWORK'), (req: AuthenticatedRequest, res) => {
+  const sockExists = fs.existsSync(process.env.SECUREGATE_CONFIGD_SOCKET || '/run/securegate/configd.sock');
+  const discovered = parseSysfsDiscoveredNics();
+  const isBareMetalOrMultiNic = sockExists || process.env.SECUREGATE_HARDWARE_AUTOSCAN === '1' || discovered.length >= 2;
+
+  if (!isBareMetalOrMultiNic) {
+    res.json({
+      simulated: true,
+      discoveredCount: discovered.length,
+      discovered,
+      message:
+        'Cloud Sandbox Preview: preserving multi-port XG appliance reference layout; on Debian/Sophos XG 430 hardware all physical PCI NICs from /sys/class/net are mapped automatically.',
+      state: configStore.getState(),
+    });
+    return;
+  }
+
+  const result = configStore.commitMutation(
+    req.session!.username,
+    req.session!.role,
+    req.ip || 'unknown',
+    'NETWORK',
+    'RESCAN_HARDWARE_NICS',
+    'sysfs:/sys/class/net',
+    `Scanned ${discovered.length} physical PCI network interfaces via sysfs`,
+    (draft) => {
+      draft.interfaces = mapDiscoveredNicsToInterfaces(discovered, draft.interfaces);
+    },
+  );
+  res.json({
+    simulated: false,
+    discoveredCount: discovered.length,
+    discovered,
+    message: `Detected and synchronized ${discovered.length} physical PCI network ports from /sys/class/net.`,
+    state: result.state,
   });
 });
 
@@ -833,6 +902,8 @@ app.patch('/api/v1/network/zones/:id', requireAuth, requirePermission('WRITE_NET
 
 app.get('/api/v1/monitor/connections', requireAuth, requirePermission('READ_ALL'), (_req, res) => {
   const state = configStore.getState();
+  const hasConfigdSock = fs.existsSync(process.env.SECUREGATE_CONFIGD_SOCKET || '/run/securegate/configd.sock');
+  const liveConntrack = hasConfigdSock ? readLiveConntrackConnections(state) : null;
   const simulatedConnections = [
     { id: 'ct-101', srcIp: '192.168.1.42', srcPort: 51422, dstIp: '52.114.128.9', dstPort: 443, protocol: 'TCP', zonePath: 'LAN -> WAN', app: 'Microsoft 365', user: 'a.sharma', bytesMb: 184.2, state: 'ESTABLISHED', ruleId: state.firewallRules[0]?.name || 'Allow LAN' },
     { id: 'ct-102', srcIp: '192.168.1.18', srcPort: 60211, dstIp: '140.82.121.4', dstPort: 443, protocol: 'TCP', zonePath: 'LAN -> WAN', app: 'GitHub', user: 'devops.ci', bytesMb: 412.6, state: 'ESTABLISHED', ruleId: state.firewallRules[0]?.name || 'Allow LAN' },
@@ -868,8 +939,8 @@ app.get('/api/v1/monitor/connections', requireAuth, requirePermission('READ_ALL'
   ];
 
   res.json({
-    simulatedTelemetry: true,
-    connections: simulatedConnections,
+    simulatedTelemetry: !liveConntrack,
+    connections: liveConntrack || simulatedConnections,
     topApplications,
     topUsers,
     trafficSeries24h,
@@ -2089,7 +2160,7 @@ app.post('/api/v1/qos/policies', requireAuth, requirePermission('WRITE_NETWORK')
 // 6. SAFE ALLOWLISTED DIAGNOSTICS (NO ARBITRARY SHELL)
 // ---------------------------------------------------------------------------
 
-app.post('/api/v1/diagnostics/run', requireAuth, requirePermission('READ_ALL'), (req: AuthenticatedRequest, res) => {
+app.post('/api/v1/diagnostics/run', requireAuth, requirePermission('READ_ALL'), async (req: AuthenticatedRequest, res) => {
   const { tool, target } = req.body as { tool?: string; target?: string };
   if (!tool || !['ping', 'traceroute', 'dns', 'route', 'conntrack'].includes(tool)) {
     res.status(400).json({ error: 'Unsupported diagnostic tool.' });
@@ -2102,22 +2173,11 @@ app.post('/api/v1/diagnostics/run', requireAuth, requirePermission('READ_ALL'), 
   }
 
   const state = configStore.getState();
-  let output = '';
-  if (tool === 'route') {
-    const matched = state.staticRoutes.find((r) => safeTarget.startsWith(r.destinationCidr.split('/')[0].slice(0, 5))) ?? state.staticRoutes[0];
-    output = `Route lookup for ${safeTarget} (Development Simulation):\n  Matched Route: ${matched.destinationCidr} via ${matched.gateway}\n  Egress Interface: ${matched.interfaceName} (metric ${matched.metric}, table ${matched.routingTable})`;
-  } else if (tool === 'dns') {
-    const internal = state.dns.internalRecords.find((r) => r.hostname === safeTarget);
-    output = internal
-      ? `Unbound Internal Authority Hit:\n  ${internal.hostname} IN ${internal.recordType} ${internal.value} (TTL 60s)`
-      : `Unbound Recursive Lookup (DoT ${state.dns.dnsOverTls ? 'Enabled' : 'Disabled'}):\n  Query: ${safeTarget}\n  Upstream: ${state.dns.upstreamServers.join(', ')}\n  RPZ Policy Status: Clean (not matched in ${state.dns.blocklists.length} active blocklists)`;
-  } else if (tool === 'conntrack') {
-    output = `Active Conntrack Entries Sample (Development Simulation):\ntcp 6 431995 ESTABLISHED src=192.168.1.42 dst=52.114.128.9 sport=51422 dport=443 [ASSURED] mark=0x1\ntcp 6 431880 ESTABLISHED src=192.168.1.18 dst=140.82.121.4 sport=60211 dport=443 [ASSURED] mark=0x1\nudp 17 118 ASSURED src=192.168.1.114 dst=1.1.1.1 sport=55102 dport=853`;
-  } else if (tool === 'ping') {
-    output = `ICMP Probe Simulation (Sandbox container lacks raw ICMP socket):\nPING ${safeTarget} via eth0 (203.0.113.10): 56 data bytes\n4 packets transmitted, 4 simulated responses, 0% packet loss, avg rtt 6.4 ms`;
-  } else {
-    output = `Traceroute Simulation to ${safeTarget}:\n 1  203.0.113.9 (ISP-A Gateway)  1.4 ms\n 2  100.64.12.1 (Core Transit)   4.8 ms\n 3  ${safeTarget}                9.2 ms`;
-  }
+  const diagResult = await runAllowlistedHostDiagnostic(
+    tool as 'ping' | 'traceroute' | 'dns' | 'route' | 'conntrack',
+    safeTarget,
+    state,
+  );
 
   configStore.recordAuditOnly({
     actor: req.session!.username,
@@ -2127,10 +2187,16 @@ app.post('/api/v1/diagnostics/run', requireAuth, requirePermission('READ_ALL'), 
     action: `RUN_${tool.toUpperCase()}`,
     target: safeTarget || 'table',
     outcome: 'SUCCESS',
-    details: `Executed allowlisted diagnostic ${tool}`,
+    details: `Executed allowlisted diagnostic ${tool} (${diagResult.liveExecuted ? 'live OS' : 'preview'})`,
   });
 
-  res.json({ tool, target: safeTarget, output, executedAt: new Date().toISOString() });
+  res.json({
+    tool,
+    target: safeTarget,
+    liveExecuted: diagResult.liveExecuted,
+    output: diagResult.output,
+    executedAt: new Date().toISOString(),
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -2467,6 +2533,29 @@ async function startServer() {
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
+  }
+
+  const sockExists = fs.existsSync(process.env.SECUREGATE_CONFIGD_SOCKET || '/run/securegate/configd.sock');
+  if (sockExists || process.env.SECUREGATE_HARDWARE_AUTOSCAN === '1') {
+    const discovered = parseSysfsDiscoveredNics();
+    if (discovered.length > 0) {
+      configStore.commitMutation(
+        'system',
+        'Super Administrator',
+        '127.0.0.1',
+        'NETWORK',
+        'BOOT_SYSFS_SCAN',
+        'sysfs:/sys/class/net',
+        `Synchronized ${discovered.length} hardware PCI NICs on appliance startup`,
+        (draft) => {
+          draft.interfaces = mapDiscoveredNicsToInterfaces(discovered, draft.interfaces);
+        },
+      );
+    } else {
+      void syncStateToLinuxAppliance(configStore.getState(), 'system-boot');
+    }
+  } else {
+    void syncStateToLinuxAppliance(configStore.getState(), 'system-boot');
   }
 
   httpServer.listen(PORT, '0.0.0.0', () => {
