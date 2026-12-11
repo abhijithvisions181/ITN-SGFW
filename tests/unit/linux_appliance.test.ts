@@ -225,8 +225,8 @@ test('reconcileStateForHardwareNics clears stale eth0/eth1/eth3 demo references 
       nicType: 'ETHERNET',
       driver: 'igb',
       macAddress: 'c8:4f:86:09:0f:51',
-      addressMode: 'DHCP',
-      ipv4Cidr: '',
+      addressMode: 'STATIC',
+      ipv4Cidr: '192.168.1.1',
       mtu: 1500,
       linkSpeedMbps: 1000,
       adminUp: true,
@@ -270,6 +270,7 @@ test('reconcileStateForHardwareNics clears stale eth0/eth1/eth3 demo references 
 
   const changed = reconcileStateForHardwareNics(draft);
   assert.equal(changed, true);
+  assert.equal(draft.interfaces[1].ipv4Cidr, '192.168.1.1/24');
   assert.ok(draft.staticRoutes.every((r) => r.interfaceName === 'enp6s0'));
   assert.equal(draft.staticRoutes[0].gateway, '192.168.120.1');
   assert.equal(draft.wanGateways.length, 1);

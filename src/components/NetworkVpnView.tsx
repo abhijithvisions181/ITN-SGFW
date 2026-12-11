@@ -901,7 +901,7 @@ export function NetworkVpnView({ mode, state, applianceSync, onStateUpdated }: N
                                 type="text"
                                 value={editIfaceCidr}
                                 onChange={(e) => setEditIfaceCidr(e.target.value)}
-                                placeholder="e.g. 10.10.1.1/24"
+                                placeholder="e.g. 192.168.1.1/24"
                                 className="w-36 px-2 py-1 bg-[#070B14] border border-blue-500 rounded text-xs text-white"
                               />
                               <input
@@ -916,9 +916,11 @@ export function NetworkVpnView({ mode, state, applianceSync, onStateUpdated }: N
                                 type="button"
                                 disabled={busy}
                                 onClick={async () => {
+                                  const raw = editIfaceCidr.trim();
+                                  const normalized = raw && /^(?:\d{1,3}\.){3}\d{1,3}$/.test(raw) ? `${raw}/24` : raw;
                                   await runAction(
-                                    () => api.updateInterface(iface.id, { ipv4Cidr: editIfaceCidr.trim(), mtu: Number(editIfaceMtu) || 1500 }),
-                                    `Updated IPv4/MTU on ${iface.linuxName}`,
+                                    () => api.updateInterface(iface.id, { ipv4Cidr: normalized, mtu: Number(editIfaceMtu) || 1500 }),
+                                    `Updated IPv4/MTU on ${iface.linuxName}${normalized !== raw ? ` (${normalized})` : ''}`,
                                   );
                                   setEditingIfaceId(null);
                                 }}

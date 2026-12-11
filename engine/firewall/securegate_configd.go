@@ -425,10 +425,15 @@ func ensureServiceRuntimeDeps(req *ApplyBundleRequest) []string {
 	// Ensure IPv4 forwarding is enabled in kernel for routing across LAN/VLAN/WAN
 	_ = os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1\n"), 0644)
 
-	// Kea DHCPv4 runtime directories (Kea drops privileges to _kea on Debian/Ubuntu)
+	// Kea DHCPv4 runtime directories & lease files (Kea drops privileges to _kea on Debian/Ubuntu)
 	for _, dir := range []string{"/var/lib/kea", "/run/kea"} {
 		_ = os.MkdirAll(dir, 0755)
 		chownIfUserExists(dir, "_kea")
+	}
+	for _, leaseFile := range []string{"/var/lib/kea/kea-leases4.csv", "/var/lib/kea/kea-leases4.csv.2"} {
+		if _, err := os.Stat(leaseFile); err == nil {
+			chownIfUserExists(leaseFile, "_kea")
+		}
 	}
 	_ = os.Chmod("/etc/kea", 0755)
 

@@ -70,6 +70,14 @@ const TLS_KEY_PATH = process.env.SECUREGATE_TLS_KEY || '/etc/securegate/certs/mg
 const CERTS_PRESENT = fs.existsSync(TLS_CERT_PATH) && fs.existsSync(TLS_KEY_PATH);
 const HTTPS_ACTIVE = CERTS_PRESENT && (process.env.NODE_ENV === 'production' || process.env.SECUREGATE_ENABLE_HTTPS === '1');
 
+function isValidIpv4CidrWithMask(val: string): boolean {
+  const m = val.trim().match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\/(\d{1,2})$/);
+  if (!m) return false;
+  const octets = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+  const prefix = Number(m[5]);
+  return octets.every((o) => o >= 0 && o <= 255) && prefix >= 1 && prefix <= 32;
+}
+
 const app = express();
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '1mb' }));
@@ -864,8 +872,8 @@ app.post('/api/v1/network/bond-bridge', requireAuth, requirePermission('WRITE_NE
     ipv4Cidr?: string;
     zoneId?: string;
   };
-  if (!linuxName || !/^[a-zA-Z0-9_-]{2,15}$/.test(linuxName) || !ipv4Cidr || !isValidNetworkExpr(ipv4Cidr)) {
-    res.status(400).json({ error: 'Valid Linux interface name (e.g. br0 or bond0) and IPv4 CIDR required.' });
+  if (!linuxName || !/^[a-zA-Z0-9_-]{2,15}$/.test(linuxName) || !ipv4Cidr || !isValidIpv4CidrWithMask(ipv4Cidr)) {
+    res.status(400).json({ error: 'Valid Linux interface name (e.g. br0 or bond0) and IPv4 CIDR with mask (e.g. 192.168.1.1/24) required.' });
     return;
   }
   const type = nicType === 'BOND' ? 'BOND' : 'BRIDGE';
@@ -996,7 +1004,7 @@ app.post('/api/v1/network/dhcp', requireAuth, requirePermission('WRITE_NETWORK')
     !name ||
     !interfaceName ||
     !subnetCidr ||
-    !isValidNetworkExpr(subnetCidr) ||
+    !isValidIpv4CidrWithMask(subnetCidr) ||
     !rangeStart ||
     !isValidNetworkExpr(rangeStart) ||
     !rangeEnd ||
@@ -1004,7 +1012,7 @@ app.post('/api/v1/network/dhcp', requireAuth, requirePermission('WRITE_NETWORK')
     !gateway ||
     !isValidNetworkExpr(gateway)
   ) {
-    res.status(400).json({ error: 'Valid Kea DHCP scope name, subnet CIDR, pool range, and gateway are required.' });
+    res.status(400).json({ error: 'Valid Kea DHCP scope name, subnet CIDR (e.g. 192.168.1.0/24), pool range, and gateway are required.' });
     return;
   }
   const cleanIface = interfaceName.trim();
@@ -1098,8 +1106,8 @@ app.post('/api/v1/network/vlan', requireAuth, requirePermission('WRITE_NETWORK')
     zoneId?: string;
   };
   const numericVlanId = Number(vlanId);
-  if (!parentInterface || !Number.isInteger(numericVlanId) || numericVlanId < 2 || numericVlanId > 4094 || !ipv4Cidr || !isValidNetworkExpr(ipv4Cidr)) {
-    res.status(400).json({ error: 'Invalid VLAN parameters (VLAN ID 2-4094 and valid IPv4 CIDR required).' });
+  if (!parentInterface || !Number.isInteger(numericVlanId) || numericVlanId < 2 || numericVlanId > 4094 || !ipv4Cidr || !isValidIpv4CidrWithMask(ipv4Cidr)) {
+    res.status(400).json({ error: 'Invalid VLAN parameters (VLAN ID 2-4094 and IPv4 CIDR with mask such as 10.30.0.1/24 required).' });
     return;
   }
   const currentIfaces = configStore.getState().interfaces;
@@ -1247,8 +1255,8 @@ app.patch('/api/v1/network/interfaces/:id', requireAuth, requirePermission('WRIT
     mtu?: number;
     adminUp?: boolean;
   };
-  if (ipv4Cidr !== undefined && ipv4Cidr.trim() !== '' && !isValidNetworkExpr(ipv4Cidr)) {
-    res.status(400).json({ error: 'Invalid IPv4 CIDR address.' });
+  if (ipv4Cidr !== undefined && ipv4Cidr.trim() !== '' && !isValidIpv4CidrWithMask(ipv4Cidr)) {
+    res.status(400).json({ error: 'IPv4 CIDR must include a subnet prefix (e.g. 192.168.1.1/24).' });
     return;
   }
   if (mtu !== undefined && (mtu < 576 || mtu > 9000)) {

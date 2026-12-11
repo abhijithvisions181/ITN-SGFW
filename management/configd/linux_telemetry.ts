@@ -421,6 +421,15 @@ export function reconcileStateForHardwareNics(draft: SecureGateState): boolean {
   const ifaceNames = new Set(draft.interfaces.map((i) => i.linuxName));
   if (ifaceNames.size === 0) return false;
 
+  // 0. Heal any bare IPv4 addresses saved without CIDR prefix (e.g. "192.168.1.1" -> "192.168.1.1/24")
+  for (const iface of draft.interfaces) {
+    const trimmed = iface.ipv4Cidr.trim();
+    if (trimmed && /^(?:\d{1,3}\.){3}\d{1,3}$/.test(trimmed)) {
+      iface.ipv4Cidr = `${trimmed}/24`;
+      changed = true;
+    }
+  }
+
   const primaryWan =
     draft.interfaces.find((i) => i.zoneId === 'z-wan' && i.adminUp && i.gatewayV4) ||
     draft.interfaces.find((i) => i.zoneId === 'z-wan' && i.adminUp) ||
