@@ -441,7 +441,10 @@ func ensureServiceRuntimeDeps(req *ApplyBundleRequest) []string {
 	}
 	_ = os.Chmod("/etc/kea", 0755)
 
-	// Suricata log & rules directories + baseline suricata.rules placeholder if suricata-update hasn't run yet
+	// Suricata log, runtime PID & rules directories + baseline suricata.rules placeholder if suricata-update hasn't run yet
+	_ = os.MkdirAll("/run/suricata", 0755)
+	_ = os.Chmod("/run/suricata", 0755)
+	chownIfUserExists("/run/suricata", "suricata")
 	_ = os.MkdirAll("/var/log/securegate/suricata", 0755)
 	_ = os.Chmod("/var/log/securegate", 0755)
 	_ = os.Chmod("/var/log/securegate/suricata", 0755)
@@ -453,6 +456,25 @@ func ensureServiceRuntimeDeps(req *ApplyBundleRequest) []string {
 	baseRulesPath := "/var/lib/suricata/rules/suricata.rules"
 	if _, err := os.Stat(baseRulesPath); errors.Is(err, os.ErrNotExist) {
 		_ = os.WriteFile(baseRulesPath, []byte("# Placeholder created by securegate-configd until suricata-update populates rules\n"), 0644)
+	}
+	if suriDefaults, hasDefaults := req.Configs["suricata_defaults"]; hasDefaults {
+		if bin := findBinary("/usr/bin/suricata", "/usr/sbin/suricata"); bin != "" {
+			modeFlag := "--af-packet"
+			if strings.Contains(suriDefaults, "LISTENMODE=nfqueue") {
+				modeFlag = "-q 0 -q 1 -q 2 -q 3"
+			}
+			dropInDir := "/etc/systemd/system/suricata.service.d"
+			dropInPath := filepath.Join(dropInDir, "securegate.conf")
+			desiredDropIn := fmt.Sprintf("[Service]\nExecStart=\nExecStart=%s -D %s -c /etc/suricata/suricata.yaml --pidfile /run/suricata/suricata.pid\n", bin, modeFlag)
+			existingDropIn, readErr := os.ReadFile(dropInPath)
+			if readErr != nil || string(existingDropIn) != desiredDropIn {
+				if writeErr := writeFileAtomic(dropInPath, desiredDropIn, 0644); writeErr == nil {
+					if systemctlBin := findBinary("/bin/systemctl", "/usr/bin/systemctl"); systemctlBin != "" {
+						_ = exec.Command(systemctlBin, "daemon-reload").Run()
+					}
+				}
+			}
+		}
 	}
 
 	// Unbound RPZ directory permissions
@@ -783,6 +805,7 @@ func reloadAllowlistedUnitsStrict(units map[string]bool, req *ApplyBundleRequest
 		action := "reload-or-restart"
 		if unit == "kea-dhcp4-server" || unit == "unbound" || unit == "suricata" {
 			action = "restart"
+			_ = exec.Command(systemctlBin, "reset-failed", unit).Run()
 		}
 		if err := runCmdChecked(systemctlBin, action, unit); err != nil {
 			failed = append(failed, unit)

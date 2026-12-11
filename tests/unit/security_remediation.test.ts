@@ -231,7 +231,7 @@ test('Phase 4: DPI classifies binary L7 signatures, TLS SNI metadata, and explic
   // 4. Suricata DPI rule generator & fwmark plans
   const dpiRules = compileAppDpiSuricataRules(state).join('\n');
   assert.match(dpiRules, /content:"\|13\|BitTorrent protocol"/);
-  assert.match(dpiRules, /nfq_set_mark:0x/);
+  assert.match(dpiRules, /nfq_set_mark:0x[0-9a-f]+\/0xffffffff;/);
   const markPlans = getAppThrottleMarkPlans(state);
   assert.ok(markPlans.some((p) => p.application === 'YouTube' && p.fwmark >= 0x30));
 });

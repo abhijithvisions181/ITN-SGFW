@@ -319,7 +319,7 @@ export function compileAppDpiSuricataRules(state: SecureGateState, startSid = 91
     );
     const verb: 'drop' | 'alert' = app.action === 'BLOCK' && isInline ? 'drop' : 'alert';
     const plan = throttlePlans.find((p) => p.ruleId === app.id);
-    const markHex = plan ? `0x${plan.fwmark.toString(16)}` : undefined;
+    const markHex = plan ? `0x${plan.fwmark.toString(16)}/0xffffffff` : undefined;
 
     if (sig) {
       lines.push(`# DPI App Rule: ${app.application} [${app.action}] (${app.identificationConfidence})`);
