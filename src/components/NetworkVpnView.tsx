@@ -17,6 +17,9 @@ export function NetworkVpnView({ mode, state, onStateUpdated }: NetworkVpnViewPr
 
   // VLAN / Bond / Bridge creation
   const [ifMode, setIfMode] = useState<'VLAN' | 'BRIDGE' | 'BOND'>('VLAN');
+  const [vlanParent, setVlanParent] = useState(
+    () => state.interfaces.find((i) => i.nicType === 'ETHERNET' || i.nicType === 'SFP_PLUS')?.linuxName || 'eth0',
+  );
   const [vlanId, setVlanId] = useState('30');
   const [bondName, setBondName] = useState('bond0');
   const [vlanCidr, setVlanCidr] = useState('10.30.0.1/24');
@@ -96,8 +99,8 @@ export function NetworkVpnView({ mode, state, onStateUpdated }: NetworkVpnViewPr
     e.preventDefault();
     if (ifMode === 'VLAN') {
       await runAction(
-        () => api.createVlan({ parentInterface: 'eth1', vlanId: Number(vlanId), displayName: vlanName, ipv4Cidr: vlanCidr, zoneId: 'z-lan' }),
-        `Created 802.1Q interface eth1.${vlanId}`,
+        () => api.createVlan({ parentInterface: vlanParent, vlanId: Number(vlanId), displayName: vlanName, ipv4Cidr: vlanCidr, zoneId: 'z-lan' }),
+        `Created 802.1Q interface ${vlanParent}.${vlanId}`,
       );
     } else {
       await runAction(
@@ -663,9 +666,27 @@ export function NetworkVpnView({ mode, state, onStateUpdated }: NetworkVpnViewPr
                 ))}
               </div>
               {ifMode === 'VLAN' ? (
-                <div>
-                  <label className="block text-xs text-slate-400 mb-1">VLAN ID (eth1)</label>
-                  <input type="number" min={2} max={4094} required value={vlanId} onChange={(e) => setVlanId(e.target.value)} className="w-full px-3 py-1.5 bg-[#070B14] border border-slate-700 rounded text-xs font-mono text-white" />
+                <div className="space-y-2">
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1">Parent Physical NIC</label>
+                    <select
+                      value={vlanParent}
+                      onChange={(e) => setVlanParent(e.target.value)}
+                      className="w-full px-3 py-1.5 bg-[#070B14] border border-slate-700 rounded text-xs font-mono text-white"
+                    >
+                      {state.interfaces
+                        .filter((i) => i.nicType === 'ETHERNET' || i.nicType === 'SFP_PLUS' || i.nicType === 'BOND')
+                        .map((i) => (
+                          <option key={i.id} value={i.linuxName}>
+                            {i.linuxName} ({i.driver})
+                          </option>
+                        ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1">VLAN ID ({vlanParent})</label>
+                    <input type="number" min={2} max={4094} required value={vlanId} onChange={(e) => setVlanId(e.target.value)} className="w-full px-3 py-1.5 bg-[#070B14] border border-slate-700 rounded text-xs font-mono text-white" />
+                  </div>
                 </div>
               ) : (
                 <div>
@@ -748,8 +769,17 @@ export function NetworkVpnView({ mode, state, onStateUpdated }: NetworkVpnViewPr
                         <div className="font-mono text-slate-500">{iface.macAddress}</div>
                       </td>
                       <td className="py-3 px-4 font-mono">
-                        <div className="text-slate-200">{iface.ipv4Cidr}</div>
-                        <div className="text-slate-500">{iface.linkSpeedMbps}M · MTU {iface.mtu}</div>
+                        <div className={iface.ipv4Cidr ? 'text-slate-200' : 'text-slate-500'}>
+                          {iface.ipv4Cidr || 'Unassigned'}
+                          {iface.gatewayV4 ? <span className="text-slate-400"> (gw {iface.gatewayV4})</span> : null}
+                        </div>
+                        <div className="text-slate-500 flex items-center gap-1.5">
+                          <span className={iface.linkUp ? 'text-emerald-400' : 'text-slate-500'}>
+                            {iface.linkUp ? 'LINK UP' : 'NO CARRIER'}
+                          </span>
+                          <span>·</span>
+                          <span>{iface.linkSpeedMbps > 0 ? `${iface.linkSpeedMbps}M` : '0M'} · MTU {iface.mtu}</span>
+                        </div>
                       </td>
                       <td className="py-3 px-4 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-1.5">
@@ -761,7 +791,7 @@ export function NetworkVpnView({ mode, state, onStateUpdated }: NetworkVpnViewPr
                             <Power className="w-3 h-3" />
                             <span className={iface.adminUp ? 'text-emerald-400' : 'text-red-400'}>{iface.adminUp ? 'UP' : 'DOWN'}</span>
                           </button>
-                          {iface.nicType !== 'ETHERNET' && (
+                          {iface.nicType !== 'ETHERNET' && iface.nicType !== 'SFP_PLUS' && (
                             <button
                               disabled={busy}
                               onClick={() => runAction(() => api.deleteInterface(iface.id), `Deleted virtual interface ${iface.linuxName}`)}

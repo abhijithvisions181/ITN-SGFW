@@ -2,7 +2,7 @@
 // Reads directly from /sys/class/net, /proc/net/nf_conntrack, and /var/log/securegate/suricata/eve.json
 // when running on a Linux firewall appliance (e.g., Sophos XG 430), with zero shell invocation.
 
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -147,22 +147,72 @@ export interface DiscoveredNic {
   macAddress: string;
   driver: string;
   linkSpeedMbps: number;
+  adminUp: boolean;
   linkUp: boolean;
   mtu: number;
   rxBytes: number;
   txBytes: number;
+  liveIpv4Cidr?: string;
+  liveGatewayV4?: string;
+}
+
+function readLiveKernelIpMap(): { ipByDev: Map<string, string>; gwByDev: Map<string, string> } {
+  const ipByDev = new Map<string, string>();
+  const gwByDev = new Map<string, string>();
+  const ipBin = fs.existsSync('/sbin/ip') ? '/sbin/ip' : fs.existsSync('/usr/sbin/ip') ? '/usr/sbin/ip' : '';
+  if (!ipBin) return { ipByDev, gwByDev };
+
+  try {
+    const addrOut = execFileSync(ipBin, ['-o', '-4', 'addr', 'show', 'scope', 'global'], {
+      encoding: 'utf8',
+      timeout: 2000,
+    });
+    for (const line of addrOut.split('\n')) {
+      const m = line.match(/^\d+:\s+([^\s@]+)(?:@\S+)?\s+inet\s+(\d+\.\d+\.\d+\.\d+\/\d+)/);
+      if (m && !ipByDev.has(m[1])) {
+        ipByDev.set(m[1], m[2]);
+      }
+    }
+  } catch {
+    // ignore if ip command fails
+  }
+
+  try {
+    const routeOut = execFileSync(ipBin, ['-4', 'route', 'show', 'default'], {
+      encoding: 'utf8',
+      timeout: 2000,
+    });
+    for (const line of routeOut.split('\n')) {
+      const gwMatch = line.match(/\bvia\s+(\d+\.\d+\.\d+\.\d+)/);
+      const devMatch = line.match(/\bdev\s+(\S+)/);
+      if (gwMatch && devMatch && !gwByDev.has(devMatch[1])) {
+        gwByDev.set(devMatch[1], gwMatch[1]);
+      }
+    }
+  } catch {
+    // ignore if route command fails
+  }
+
+  return { ipByDev, gwByDev };
 }
 
 export function parseSysfsDiscoveredNics(sysNetBase = '/sys/class/net'): DiscoveredNic[] {
   if (!fs.existsSync(sysNetBase)) return [];
   const entries = fs.readdirSync(sysNetBase);
   const discovered: DiscoveredNic[] = [];
+  const isRealHost = sysNetBase === '/sys/class/net';
+  const { ipByDev, gwByDev } = isRealHost
+    ? readLiveKernelIpMap()
+    : { ipByDev: new Map<string, string>(), gwByDev: new Map<string, string>() };
 
-  for (const iface of entries.sort()) {
-    if (iface === 'lo' || !/^[a-zA-Z0-9._-]{2,15}$/.test(iface)) continue;
+  // Natural numeric sort so enp6s0..enp9s0 precede enp10s0..enp14s0f1
+  const sortedEntries = entries.sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
+
+  for (const iface of sortedEntries) {
+    if (iface === 'lo' || !/^[a-zA-Z0-9._-]{2,20}$/.test(iface)) continue;
     const ifaceDir = path.join(sysNetBase, iface);
     const deviceDir = path.join(ifaceDir, 'device');
-    if (!fs.existsSync(deviceDir)) continue; // Physical PCI / NIC ports only
+    if (!fs.existsSync(deviceDir)) continue; // Physical PCI / USB NIC ports only
 
     const readSafe = (rel: string, fallback: string) => {
       try {
@@ -180,9 +230,14 @@ export function parseSysfsDiscoveredNics(sysNetBase = '/sys/class/net'): Discove
       driver = 'linux-netdev';
     }
 
-    const speedNum = Number(readSafe('speed', '0'));
-    const linkSpeedMbps = Number.isFinite(speedNum) && speedNum > 0 ? speedNum : 1000;
     const operstate = readSafe('operstate', 'down');
+    const linkUp = operstate === 'up';
+    const flagsHex = readSafe('flags', '');
+    const flagsNum = flagsHex ? Number.parseInt(flagsHex, 16) : NaN;
+    const adminUp = Number.isFinite(flagsNum) ? (flagsNum & 0x1) !== 0 : linkUp;
+
+    const speedNum = Number(readSafe('speed', '0'));
+    const linkSpeedMbps = linkUp && Number.isFinite(speedNum) && speedNum > 0 ? speedNum : 0;
     const mtuNum = Number(readSafe('mtu', '1500'));
     const rxBytes = Number(readSafe('statistics/rx_bytes', '0')) || 0;
     const txBytes = Number(readSafe('statistics/tx_bytes', '0')) || 0;
@@ -192,14 +247,21 @@ export function parseSysfsDiscoveredNics(sysNetBase = '/sys/class/net'): Discove
       macAddress: readSafe('address', '00:00:00:00:00:00'),
       driver,
       linkSpeedMbps,
-      linkUp: operstate === 'up',
+      adminUp,
+      linkUp,
       mtu: Number.isFinite(mtuNum) && mtuNum >= 576 ? mtuNum : 1500,
       rxBytes,
       txBytes,
+      liveIpv4Cidr: ipByDev.get(iface),
+      liveGatewayV4: gwByDev.get(iface),
     });
   }
 
   return discovered;
+}
+
+function isPlaceholderAutoIp(cidr: string): boolean {
+  return cidr === '192.168.1.1/24' || cidr === '0.0.0.0/0' || /^10\.10\.\d+\.1\/24$/.test(cidr);
 }
 
 export function mapDiscoveredNicsToInterfaces(
@@ -209,43 +271,67 @@ export function mapDiscoveredNicsToInterfaces(
   const existingMap = new Map(existing.map((e) => [e.linuxName, e]));
   const physical = nics.map((nic, index): NetworkInterface => {
     const prev = existingMap.get(nic.linuxName);
+    const isSfpDriver = /^(ixgbe|i40e|ice|mlx4_en|mlx5_core|bnxt_en|sfc)$/i.test(nic.driver);
+    const nicType = isSfpDriver || nic.linkSpeedMbps >= 10000 ? 'SFP_PLUS' : 'ETHERNET';
+    const hasLiveKernelIp = nic.liveIpv4Cidr !== undefined || nic.liveGatewayV4 !== undefined;
+    const defaultPortLabel = `Port${index + 1} — ${nic.linuxName} (${nic.driver})`;
+
     if (prev) {
+      const resolvedCidr =
+        nic.liveIpv4Cidr !== undefined
+          ? nic.liveIpv4Cidr
+          : isPlaceholderAutoIp(prev.ipv4Cidr) && !nic.linkUp
+            ? ''
+            : prev.ipv4Cidr;
+
       return {
         ...prev,
+        displayName: prev.displayName.startsWith('Port') ? defaultPortLabel : prev.displayName,
+        nicType,
         macAddress: nic.macAddress,
         driver: nic.driver,
         linkSpeedMbps: nic.linkSpeedMbps,
+        adminUp: nic.adminUp,
         linkUp: nic.linkUp,
         mtu: nic.mtu,
+        ipv4Cidr: hasLiveKernelIp || isPlaceholderAutoIp(prev.ipv4Cidr) ? resolvedCidr : prev.ipv4Cidr,
+        gatewayV4: nic.liveGatewayV4 !== undefined ? nic.liveGatewayV4 : prev.gatewayV4,
       };
     }
-    const isFirstWan = index === 1;
-    const isFirstLan = index === 0;
+
+    const detectedGw = nic.liveGatewayV4;
+    const detectedIp = nic.liveIpv4Cidr ?? '';
+    const isWanCandidate = Boolean(detectedGw) && !detectedIp.startsWith('192.168.');
+
     return {
       id: `if-hw-${nic.linuxName}`,
       linuxName: nic.linuxName,
-      displayName: isFirstLan
-        ? `Port${index + 1} — Primary LAN (${nic.driver})`
-        : isFirstWan
-          ? `Port${index + 1} — Primary WAN (${nic.driver})`
-          : `Port${index + 1} — ${nic.linuxName} (${nic.driver})`,
-      zoneId: isFirstWan ? 'z-wan' : 'z-lan',
-      nicType: nic.linkSpeedMbps >= 10000 ? 'SFP_PLUS' : 'ETHERNET',
+      displayName: defaultPortLabel,
+      zoneId: isWanCandidate ? 'z-wan' : 'z-lan',
+      nicType,
       driver: nic.driver,
       macAddress: nic.macAddress,
-      addressMode: isFirstWan ? 'DHCP' : 'STATIC',
-      ipv4Cidr: isFirstLan ? '192.168.1.1/24' : isFirstWan ? '0.0.0.0/0' : `10.10.${index + 10}.1/24`,
+      addressMode: detectedIp ? 'STATIC' : 'DHCP',
+      ipv4Cidr: detectedIp,
+      gatewayV4: detectedGw,
       mtu: nic.mtu,
       linkSpeedMbps: nic.linkSpeedMbps,
-      adminUp: true,
+      adminUp: nic.adminUp,
       linkUp: nic.linkUp,
       rxMbps: 0,
       txMbps: 0,
     };
   });
 
-  // Preserve VLAN, Bond, Bridge logical interfaces
-  const logical = existing.filter((i) => i.nicType === 'VLAN' || i.nicType === 'BOND' || i.nicType === 'BRIDGE');
+  // Preserve logical BOND, BRIDGE, and only VLANs whose parent NIC exists on discovered hardware
+  const physicalNames = new Set(physical.map((p) => p.linuxName));
+  const logical = existing.filter((i) => {
+    if (i.nicType === 'BOND' || i.nicType === 'BRIDGE') return true;
+    if (i.nicType === 'VLAN') {
+      return !i.parentInterface || physicalNames.has(i.parentInterface);
+    }
+    return false;
+  });
   return [...physical, ...logical];
 }
 

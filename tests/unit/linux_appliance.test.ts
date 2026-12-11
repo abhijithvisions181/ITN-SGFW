@@ -94,6 +94,43 @@ test('parseSysfsDiscoveredNics & mapDiscoveredNicsToInterfaces discover PCI NICs
   }
 });
 
+test('parseSysfsDiscoveredNics sorts enp6s0 before enp10s0, reports 0 Mbps when down, and prunes nonexistent eth1.20 demo VLAN', () => {
+  const tmpSysfs = fs.mkdtempSync(path.join(os.tmpdir(), 'sg-xg430-'));
+  try {
+    const igbDrv = path.join(tmpSysfs, '_drivers', 'igb');
+    fs.mkdirSync(igbDrv, { recursive: true });
+
+    for (const [name, state, speed, flags] of [
+      ['enp10s0', 'down', '-1', '0x1002'],
+      ['enp6s0', 'up', '1000', '0x1003'],
+    ]) {
+      const d = path.join(tmpSysfs, name);
+      fs.mkdirSync(path.join(d, 'device'), { recursive: true });
+      fs.mkdirSync(path.join(d, 'statistics'), { recursive: true });
+      fs.symlinkSync(igbDrv, path.join(d, 'device', 'driver'));
+      fs.writeFileSync(path.join(d, 'operstate'), `${state}\n`);
+      fs.writeFileSync(path.join(d, 'speed'), `${speed}\n`);
+      fs.writeFileSync(path.join(d, 'flags'), `${flags}\n`);
+      fs.writeFileSync(path.join(d, 'address'), 'c8:4f:86:09:0f:50\n');
+    }
+
+    const nics = parseSysfsDiscoveredNics(tmpSysfs);
+    assert.equal(nics[0].linuxName, 'enp6s0');
+    assert.equal(nics[0].linkUp, true);
+    assert.equal(nics[0].linkSpeedMbps, 1000);
+    assert.equal(nics[1].linuxName, 'enp10s0');
+    assert.equal(nics[1].linkUp, false);
+    assert.equal(nics[1].adminUp, false);
+    assert.equal(nics[1].linkSpeedMbps, 0);
+
+    const mapped = mapDiscoveredNicsToInterfaces(nics, configStore.getState().interfaces);
+    assert.equal(mapped[0].linuxName, 'enp6s0');
+    assert.equal(mapped.some((i) => i.linuxName === 'eth1.20'), false);
+  } finally {
+    fs.rmSync(tmpSysfs, { recursive: true, force: true });
+  }
+});
+
 test('buildApplianceApplyBundle & syncStateToLinuxAppliance write atomic OS configs inside staging directory', async () => {
   const stagingRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sg-stage-'));
   const prevEnv = process.env.SECUREGATE_CONF_STAGING_DIR;

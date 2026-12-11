@@ -1243,8 +1243,8 @@ app.delete('/api/v1/network/interfaces/:id', requireAuth, requirePermission('WRI
     res.status(404).json({ error: 'Network interface not found.' });
     return;
   }
-  if (existing.nicType === 'ETHERNET') {
-    res.status(400).json({ error: 'Physical Ethernet NICs cannot be deleted; toggle Admin State instead.' });
+  if (existing.nicType === 'ETHERNET' || existing.nicType === 'SFP_PLUS') {
+    res.status(400).json({ error: 'Physical Ethernet/SFP+ NICs cannot be deleted; toggle Admin State instead.' });
     return;
   }
   const result = configStore.commitMutation(
