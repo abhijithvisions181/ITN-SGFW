@@ -745,14 +745,14 @@ export function NetworkVpnView({ mode, state, applianceSync, onStateUpdated }: N
           }`}
         >
           <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-          <div className="space-y-1">
-            <div className="font-medium">
+          <div className="space-y-1 min-w-0 flex-1">
+            <div className="font-medium break-words">
               {!applianceSync.success || applianceSync.rolledBack
                 ? `OS Apply Failed${applianceSync.rolledBack ? ' (Rolled Back)' : ''}: ${applianceSync.message}`
                 : `OS Sync Notice: ${applianceSync.message}`}
             </div>
             {applianceSync.warnings.length > 0 && (
-              <div className="text-[11px] opacity-90">{applianceSync.warnings.join(' · ')}</div>
+              <div className="text-[11px] opacity-90 max-h-32 overflow-y-auto break-words">{applianceSync.warnings.join(' · ')}</div>
             )}
           </div>
         </div>

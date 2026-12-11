@@ -13,8 +13,10 @@ test('compiles FRR, Kea DHCPv4, Unbound, Suricata, ClamAV, TLS inspection, stron
   assert.match(compiled.frrConf, /ip route 0\.0\.0\.0\/0 203\.0\.113\.9 eth0/);
   const kea = JSON.parse(compiled.keaDhcp4Conf) as { Dhcp4: { subnet4: unknown[] } };
   assert.ok(Array.isArray(kea.Dhcp4.subnet4) && kea.Dhcp4.subnet4.length >= 2);
+  assert.match(compiled.unboundConf, /module-config: "respip validator iterator"/);
   assert.match(compiled.unboundConf, /forward-tls-upstream: yes/);
   assert.match(compiled.unboundConf, /rpz:/);
+  assert.match(compiled.suricataYaml, /HTTP_PORTS:/);
   assert.match(compiled.suricataYaml, /nfq:/);
   assert.match(compiled.suricataCustomRules, /SecureGate IPS/);
   assert.match(compiled.clamavConf, /MaxScanSize/);

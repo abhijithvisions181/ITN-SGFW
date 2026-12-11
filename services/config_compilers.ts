@@ -95,6 +95,7 @@ export function compileKeaDhcp4Config(state: SecureGateState): string {
 
 export function compileUnboundConfig(state: SecureGateState): string {
   const lanInterfaces = state.interfaces.filter((i) => i.zoneId === 'z-lan' && i.adminUp);
+  const enabledFeeds = state.dns.blocklists.filter((b) => b.enabled);
   const lines = [
     `# ITN SecureGate OS — Unbound Recursive & Filtering DNS (${state.appliance.hostname})`,
     'server:',
@@ -104,6 +105,7 @@ export function compileUnboundConfig(state: SecureGateState): string {
     '  do-ip6: yes',
     '  do-udp: yes',
     '  do-tcp: yes',
+    ...(enabledFeeds.length > 0 ? ['  module-config: "respip validator iterator"'] : []),
     `  msg-cache-size: ${Math.max(32, Math.floor(state.dns.cacheSizeMb / 2))}m`,
     `  rrset-cache-size: ${state.dns.cacheSizeMb}m`,
     '  harden-glue: yes',
@@ -112,13 +114,19 @@ export function compileUnboundConfig(state: SecureGateState): string {
     '  hide-version: yes',
   ];
 
-  for (const iface of lanInterfaces) {
-    const ipOnly = iface.ipv4Cidr.split('/')[0];
-    if (ipOnly) lines.push(`  interface: ${ipOnly}`);
+  const lanIps = Array.from(
+    new Set(lanInterfaces.map((iface) => iface.ipv4Cidr.split('/')[0]).filter(Boolean)),
+  );
+  if (lanIps.length > 0) {
+    lines.push('  interface: 127.0.0.1');
+    for (const ipOnly of lanIps) {
+      lines.push(`  interface: ${ipOnly}`);
+    }
   }
   lines.push('  access-control: 127.0.0.0/8 allow');
   lines.push('  access-control: 192.168.0.0/16 allow');
   lines.push('  access-control: 10.0.0.0/8 allow');
+  lines.push('  access-control: 172.16.0.0/12 allow');
   lines.push('  access-control: 0.0.0.0/0 refuse');
   lines.push('');
   lines.push('  # Internal DNS Authoritative Records');
@@ -144,7 +152,6 @@ export function compileUnboundConfig(state: SecureGateState): string {
     }
   }
 
-  const enabledFeeds = state.dns.blocklists.filter((b) => b.enabled);
   if (enabledFeeds.length > 0) {
     lines.push('');
     lines.push('# Active Unbound RPZ Threat Blocklist Feeds (files materialized by securegate-configd)');
@@ -178,6 +185,31 @@ export function compileSuricataConfig(state: SecureGateState): string {
     '  address-groups:',
     '    HOME_NET: "[192.168.0.0/16,10.0.0.0/8,172.16.0.0/12]"',
     '    EXTERNAL_NET: "!$HOME_NET"',
+    '    HTTP_SERVERS: "$HOME_NET"',
+    '    SMTP_SERVERS: "$HOME_NET"',
+    '    SQL_SERVERS: "$HOME_NET"',
+    '    DNS_SERVERS: "$HOME_NET"',
+    '    TELNET_SERVERS: "$HOME_NET"',
+    '    AIM_SERVERS: "$EXTERNAL_NET"',
+    '    DC_SERVERS: "$HOME_NET"',
+    '    DNP3_SERVER: "$HOME_NET"',
+    '    DNP3_CLIENT: "$HOME_NET"',
+    '    MODBUS_CLIENT: "$HOME_NET"',
+    '    MODBUS_SERVER: "$HOME_NET"',
+    '    ENIP_CLIENT: "$HOME_NET"',
+    '    ENIP_SERVER: "$HOME_NET"',
+    '  port-groups:',
+    '    HTTP_PORTS: "80"',
+    '    SHELLCODE_PORTS: "!80"',
+    '    ORACLE_PORTS: 1521',
+    '    SSH_PORTS: 22',
+    '    DNP3_PORTS: 20000',
+    '    MODBUS_PORTS: 502',
+    '    FILE_DATA_PORTS: "[$HTTP_PORTS,110,143]"',
+    '    FTP_PORTS: 21',
+    '    GENEVE_PORTS: 6081',
+    '    VXLAN_PORTS: 4789',
+    '    TEREDO_PORTS: 3544',
     'default-log-dir: /var/log/securegate/suricata/',
     'app-layer:',
     '  protocols:',
@@ -218,10 +250,15 @@ export function compileSuricataConfig(state: SecureGateState): string {
     const fallbackIf = state.interfaces.find((i) => i.adminUp && (i.nicType === 'ETHERNET' || i.nicType === 'SFP_PLUS'));
     const afIfaces = wanIfaces.length > 0 ? wanIfaces : fallbackIf ? [fallbackIf] : [];
     lines.push('af-packet:');
-    for (const iface of afIfaces) {
-      lines.push(`  - interface: ${iface.linuxName}`);
+    if (afIfaces.length > 0) {
+      for (const iface of afIfaces) {
+        lines.push(`  - interface: ${iface.linuxName}`);
+        lines.push('    cluster-type: cluster_flow');
+        lines.push('    defrag: yes');
+      }
+    } else {
+      lines.push('  - interface: lo');
       lines.push('    cluster-type: cluster_flow');
-      lines.push('    defrag: yes');
     }
   }
 

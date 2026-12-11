@@ -307,7 +307,11 @@ func validateServiceFileBinary(validator string, filePath string, req *ApplyBund
 			cmd.Stderr = &out
 			cmd.Stdout = &out
 			if err := cmd.Run(); err != nil {
-				return fmt.Errorf("suricata -T failed: %s", strings.TrimSpace(out.String()))
+				msg := strings.TrimSpace(out.String())
+				if len(msg) > 600 {
+					msg = msg[:600] + "... (truncated)"
+				}
+				return fmt.Errorf("suricata -T failed: %s", msg)
 			}
 		}
 	case "squid":
@@ -450,6 +454,13 @@ func ensureServiceRuntimeDeps(req *ApplyBundleRequest) []string {
 	if _, err := os.Stat(baseRulesPath); errors.Is(err, os.ErrNotExist) {
 		_ = os.WriteFile(baseRulesPath, []byte("# Placeholder created by securegate-configd until suricata-update populates rules\n"), 0644)
 	}
+
+	// Unbound RPZ directory permissions
+	_ = os.MkdirAll("/var/lib/unbound/rpz", 0755)
+	_ = os.Chmod("/var/lib/unbound", 0755)
+	_ = os.Chmod("/var/lib/unbound/rpz", 0755)
+	chownIfUserExists("/var/lib/unbound", "unbound")
+	chownIfUserExists("/var/lib/unbound/rpz", "unbound")
 
 	// ClamAV & c-icap runtime directories
 	_ = os.MkdirAll("/var/log/securegate/clamav", 0755)
