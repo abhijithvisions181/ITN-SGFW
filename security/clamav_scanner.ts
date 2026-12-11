@@ -197,7 +197,17 @@ export async function scanBufferWithClamd(buffer: Buffer): Promise<ClamavScanRes
   });
 }
 
+export function usesUbuntuVirusScanModule(): boolean {
+  return (
+    !fs.existsSync('/usr/lib/x86_64-linux-gnu/c_icap/squidclamav.so') &&
+    fs.existsSync('/usr/lib/x86_64-linux-gnu/c_icap/virus_scan.so')
+  );
+}
+
 export function compileCicapConfig(state: SecureGateState): string {
+  const icapServiceLine = usesUbuntuVirusScanModule()
+    ? 'Service antivirus virus_scan.so'
+    : 'Service squidclamav squidclamav.so';
   return [
     `# ITN SecureGate OS — c-icap Server Configuration (${state.appliance.hostname})`,
     '# Target: /etc/c-icap/c-icap.conf',
@@ -219,7 +229,7 @@ export function compileCicapConfig(state: SecureGateState): string {
     'DebugLevel 1',
     'ModulesDir /usr/lib/x86_64-linux-gnu/c_icap',
     'ServicesDir /usr/lib/x86_64-linux-gnu/c_icap',
-    'Service squidclamav squidclamav.so',
+    icapServiceLine,
   ].join('\n');
 }
 

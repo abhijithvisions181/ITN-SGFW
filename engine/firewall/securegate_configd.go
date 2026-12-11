@@ -497,7 +497,6 @@ func ensureServiceRuntimeDeps(req *ApplyBundleRequest) []string {
 			if _, vsErr := os.Stat("/usr/lib/x86_64-linux-gnu/c_icap/virus_scan.so"); vsErr == nil {
 				adapted := strings.ReplaceAll(cicapCfg, "Service squidclamav squidclamav.so", "Service antivirus virus_scan.so")
 				_ = writeFileAtomic("/etc/c-icap/c-icap.conf", adapted, 0644)
-				warnings = append(warnings, "c-icap: squidclamav.so not installed; adapted to virus_scan.so")
 			}
 		}
 	}

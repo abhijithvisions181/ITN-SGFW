@@ -8,7 +8,7 @@ import {
   compileSuricataCustomRules,
   compileTlsInspectionPolicyConfig,
 } from '../security/security_engine.ts';
-import { compileCicapConfig, compileSquidClamavConfig } from '../security/clamav_scanner.ts';
+import { compileCicapConfig, compileSquidClamavConfig, usesUbuntuVirusScanModule } from '../security/clamav_scanner.ts';
 import { compileUnboundRpzZones, compileWebCategoryFiles, slugifyCategory } from '../security/web_categorizer.ts';
 import {
   compileOpenVpnServerConfig,
@@ -427,17 +427,18 @@ export function compileSquidTlsAppConfig(state: SecureGateState): string {
     lines.push('');
   }
 
-  // Real ClamAV ICAP Proxy Integration (via c-icap + squidclamav)
+  // Real ClamAV ICAP Proxy Integration (via c-icap + squidclamav / virus_scan)
   if (state.antivirus.scanHttpDownloads) {
-    lines.push('# Real ClamAV ICAP File Scanning Pipeline (c-icap + squidclamav)');
+    const icapServicePath = usesUbuntuVirusScanModule() ? 'antivirus' : 'squidclamav';
+    lines.push('# Real ClamAV ICAP File Scanning Pipeline (c-icap)');
     lines.push('icap_enable on');
     lines.push('icap_send_client_ip on');
     lines.push('icap_send_client_username on');
     lines.push('icap_client_username_header X-Authenticated-User');
     lines.push('icap_preview_enable on');
     lines.push('icap_preview_size 1024');
-    lines.push('icap_service service_avi_req reqmod_precache icap://127.0.0.1:1344/squidclamav bypass=0');
-    lines.push('icap_service service_avi_resp respmod_precache icap://127.0.0.1:1344/squidclamav bypass=0');
+    lines.push(`icap_service service_avi_req reqmod_precache icap://127.0.0.1:1344/${icapServicePath} bypass=0`);
+    lines.push(`icap_service service_avi_resp respmod_precache icap://127.0.0.1:1344/${icapServicePath} bypass=0`);
     lines.push('adaptation_access service_avi_req allow localnet');
     lines.push('adaptation_access service_avi_resp allow localnet');
     lines.push('');
