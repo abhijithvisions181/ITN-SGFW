@@ -776,7 +776,20 @@ func reloadAllowlistedUnitsStrict(units map[string]bool, req *ApplyBundleRequest
 		delete(units, "wg-quick@wg0")
 	}
 
+	// Restart required/core fast units first (kea-dhcp4-server, unbound) before optional slow units (suricata, squid, clamav)
+	orderedUnits := make([]string, 0, len(units))
 	for unit := range units {
+		if unit == "kea-dhcp4-server" || unit == "unbound" {
+			orderedUnits = append(orderedUnits, unit)
+		}
+	}
+	for unit := range units {
+		if unit != "kea-dhcp4-server" && unit != "unbound" {
+			orderedUnits = append(orderedUnits, unit)
+		}
+	}
+
+	for _, unit := range orderedUnits {
 		if unit == "" {
 			continue
 		}
@@ -956,8 +969,23 @@ func handleApplyBundle(w http.ResponseWriter, r *http.Request) {
 		spec configTargetSpec
 	}{}
 
+	backupByPath := map[string]fileBackup{}
+	for _, b := range fileBackups {
+		backupByPath[b.Path] = b
+	}
+	unitChanged := map[string]bool{}
+	systemctlBin := findBinary("/bin/systemctl", "/usr/bin/systemctl")
+	isUnitActive := func(unit string) bool {
+		if systemctlBin == "" || unit == "" {
+			return false
+		}
+		return exec.Command(systemctlBin, "is-active", "--quiet", unit).Run() == nil
+	}
+
 	for key, content := range req.Configs {
 		spec, _ := resolveTargetSpec(key)
+		prev, hasPrev := backupByPath[spec.Path]
+		changed := !hasPrev || !prev.Existed || !bytes.Equal(prev.Content, []byte(content))
 		if err := writeFileAtomic(spec.Path, content, spec.Mode); err != nil {
 			rb := rollbackAll()
 			w.WriteHeader(http.StatusInternalServerError)
@@ -968,16 +996,25 @@ func handleApplyBundle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		applied = append(applied, key)
-		if spec.Unit != "" {
+		if changed && spec.Unit != "" {
+			unitChanged[spec.Unit] = true
+		}
+		if spec.Unit != "" && (spec.Required || changed || !isUnitActive(spec.Unit)) {
 			unitsToReload[spec.Unit] = true
 		}
-		if spec.Validator != "" {
+		if spec.Validator != "" && (spec.Required || changed || !isUnitActive(spec.Unit)) {
 			writtenSpecs = append(writtenSpecs, struct {
 				key  string
 				spec configTargetSpec
 			}{key: key, spec: spec})
 		}
 	}
+	// If VLANs changed, ensure kea/unbound reload even if only interfaces shifted
+	if len(req.Vlans) > 0 {
+		unitsToReload["kea-dhcp4-server"] = true
+		unitsToReload["unbound"] = true
+	}
+	_ = unitChanged
 	warnings = append(warnings, ensureServiceRuntimeDeps(&req)...)
 
 	// 4. Commit kernel network primitives FIRST so VLAN netdevs (e.g. enp7s0.30) exist before Kea/Unbound/nftables validate & bind

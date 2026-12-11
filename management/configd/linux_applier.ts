@@ -216,7 +216,7 @@ function postUnixSocket(sockPath: string, apiPath: string, bodyJson: string): Pr
           'Content-Type': 'application/json',
           'Content-Length': Buffer.byteLength(bodyJson),
         },
-        timeout: 15000,
+        timeout: 120000,
       },
       (res) => {
         const chunks: Buffer[] = [];
