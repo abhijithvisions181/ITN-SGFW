@@ -4,11 +4,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { configStore } from '../../management/configd/store.ts';
-import { compileSquidTlsAppConfig } from '../../services/config_compilers.ts';
+import { compileKeaDhcp4Config, compileSquidTlsAppConfig } from '../../services/config_compilers.ts';
 import {
   mapDiscoveredNicsToInterfaces,
+  parseKeaLeasesCsv,
   parseProcNetConntrack,
   parseSysfsDiscoveredNics,
+  reconcileStateForHardwareNics,
 } from '../../management/configd/linux_telemetry.ts';
 import {
   buildApplianceApplyBundle,
@@ -140,6 +142,7 @@ test('buildApplianceApplyBundle & syncStateToLinuxAppliance write atomic OS conf
     const state = configStore.getState();
     const bundle = buildApplianceApplyBundle(state, 'unit-test');
     assert.ok(bundle.nft_script.includes('table inet securegate'));
+    assert.ok(bundle.interfaces.length >= 1);
     assert.ok(bundle.vlans.length >= 1);
     assert.ok(bundle.routes.length >= 1);
     assert.ok(bundle.qos.length >= 1);
@@ -158,4 +161,155 @@ test('buildApplianceApplyBundle & syncStateToLinuxAppliance write atomic OS conf
     else process.env.SECUREGATE_CONF_STAGING_DIR = prevEnv;
     fs.rmSync(stagingRoot, { recursive: true, force: true });
   }
+});
+
+test('compileKeaDhcp4Config deduplicates interfaces and binds subnet4[].interface; compileSquidTlsAppConfig omits ssl-bump when disabled', () => {
+  const state = structuredClone(configStore.getState());
+  state.tlsInspection.enabled = false;
+  state.dhcpScopes.push({
+    id: 'dhcp-dup',
+    name: 'Secondary Pool',
+    interfaceName: 'eth1',
+    subnetCidr: '192.168.2.0/24',
+    rangeStart: '192.168.2.10',
+    rangeEnd: '192.168.2.50',
+    gateway: '192.168.2.1',
+    dnsServers: '192.168.2.1',
+    leaseSeconds: 3600,
+    activeLeases: 0,
+    enabled: true,
+  });
+
+  const keaParsed = JSON.parse(compileKeaDhcp4Config(state)) as {
+    Dhcp4: {
+      'interfaces-config': { interfaces: string[] };
+      subnet4: Array<{ id: number; interface?: string; subnet: string }>;
+    };
+  };
+  assert.deepEqual(keaParsed.Dhcp4['interfaces-config'].interfaces, ['eth1', 'eth1.20']);
+  assert.equal(keaParsed.Dhcp4.subnet4[0].interface, 'eth1');
+  assert.equal(keaParsed.Dhcp4.subnet4[1].interface, 'eth1.20');
+
+  const squidNoTls = compileSquidTlsAppConfig(state);
+  assert.doesNotMatch(squidNoTls, /https_port 3129/);
+  assert.doesNotMatch(squidNoTls, /ssl_bump/);
+  assert.match(squidNoTls, /icap_enable on/);
+});
+
+test('reconcileStateForHardwareNics clears stale eth0/eth1/eth3 demo references on real XG hardware and preserves valid VLAN/DHCP', () => {
+  const draft = structuredClone(configStore.getState());
+  draft.interfaces = [
+    {
+      id: 'if-hw-enp6s0',
+      linuxName: 'enp6s0',
+      displayName: 'Port1 — enp6s0 (igb)',
+      zoneId: 'z-wan',
+      nicType: 'ETHERNET',
+      driver: 'igb',
+      macAddress: 'c8:4f:86:09:0f:50',
+      addressMode: 'STATIC',
+      ipv4Cidr: '192.168.120.240/24',
+      gatewayV4: '192.168.120.1',
+      mtu: 1500,
+      linkSpeedMbps: 1000,
+      adminUp: true,
+      linkUp: true,
+      rxMbps: 0,
+      txMbps: 0,
+    },
+    {
+      id: 'if-hw-enp7s0',
+      linuxName: 'enp7s0',
+      displayName: 'Port2 — enp7s0 (igb)',
+      zoneId: 'z-lan',
+      nicType: 'ETHERNET',
+      driver: 'igb',
+      macAddress: 'c8:4f:86:09:0f:51',
+      addressMode: 'DHCP',
+      ipv4Cidr: '',
+      mtu: 1500,
+      linkSpeedMbps: 1000,
+      adminUp: true,
+      linkUp: true,
+      rxMbps: 0,
+      txMbps: 0,
+    },
+    {
+      id: 'if-vlan-30',
+      linuxName: 'enp7s0.30',
+      displayName: 'IoT Isolated VLAN',
+      zoneId: 'z-lan',
+      nicType: 'VLAN',
+      driver: '8021q',
+      macAddress: 'c8:4f:86:09:0f:51',
+      addressMode: 'STATIC',
+      ipv4Cidr: '10.30.0.1/24',
+      mtu: 1500,
+      linkSpeedMbps: 1000,
+      adminUp: true,
+      linkUp: true,
+      vlanId: 30,
+      parentInterface: 'enp7s0',
+      rxMbps: 0,
+      txMbps: 0,
+    },
+  ];
+  draft.dhcpScopes.push({
+    id: 'dhcp-30',
+    name: 'IoT VLAN30',
+    interfaceName: 'enp7s0.30',
+    subnetCidr: '10.30.0.0/24',
+    rangeStart: '10.30.0.50',
+    rangeEnd: '10.30.0.200',
+    gateway: '10.30.0.1',
+    dnsServers: '10.30.0.1',
+    leaseSeconds: 86400,
+    activeLeases: 0,
+    enabled: true,
+  });
+
+  const changed = reconcileStateForHardwareNics(draft);
+  assert.equal(changed, true);
+  assert.ok(draft.staticRoutes.every((r) => r.interfaceName === 'enp6s0'));
+  assert.equal(draft.staticRoutes[0].gateway, '192.168.120.1');
+  assert.equal(draft.wanGateways.length, 1);
+  assert.equal(draft.wanGateways[0].interfaceName, 'enp6s0');
+  assert.equal(draft.natRules[0].outboundInterface, 'enp6s0');
+  assert.equal(draft.qosPolicies.length, 0);
+  assert.equal(draft.dhcpScopes.length, 1);
+  assert.equal(draft.dhcpScopes[0].interfaceName, 'enp7s0.30');
+  assert.equal(draft.ha.mode, 'STANDALONE');
+  assert.equal(draft.ha.heartbeatInterface, 'enp7s0');
+});
+
+test('parseKeaLeasesCsv counts only active non-expired leases per DHCP scope subnet', () => {
+  const now = 1800000000;
+  const csv = [
+    'address,hwaddr,client_id,valid_lifetime,expire,subnet_id,fqdn_fwd,fqdn_rev,hostname,state,user_context',
+    `10.30.0.50,aa:bb:cc:dd:ee:01,,86400,${now + 500},1,0,0,iot-cam1,0,`,
+    `10.30.0.51,aa:bb:cc:dd:ee:02,,86400,${now + 500},1,0,0,iot-cam2,0,`,
+    `10.30.0.52,aa:bb:cc:dd:ee:03,,86400,${now - 10},1,0,0,old-dev,0,`,
+    `10.30.0.53,aa:bb:cc:dd:ee:04,,86400,${now + 500},1,0,0,reclaimed,2,`,
+  ].join('\n');
+
+  const counts = parseKeaLeasesCsv(
+    csv,
+    [
+      {
+        id: 'dhcp-30',
+        name: 'VLAN 30',
+        interfaceName: 'enp7s0.30',
+        subnetCidr: '10.30.0.0/24',
+        rangeStart: '10.30.0.50',
+        rangeEnd: '10.30.0.200',
+        gateway: '10.30.0.1',
+        dnsServers: '10.30.0.1',
+        leaseSeconds: 86400,
+        activeLeases: 0,
+        enabled: true,
+      },
+    ],
+    now,
+  );
+  assert.equal(counts['dhcp-30'], 2);
 });

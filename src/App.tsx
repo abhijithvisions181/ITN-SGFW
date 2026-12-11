@@ -291,9 +291,9 @@ export default function App() {
           ) : activeTab === 'firewall' ? (
             <FirewallNatView state={overview.state} onStateUpdated={refreshOverview} />
           ) : activeTab === 'network' ? (
-            <NetworkVpnView mode="network" state={overview.state} onStateUpdated={refreshOverview} />
+            <NetworkVpnView mode="network" state={overview.state} applianceSync={overview.applianceSync} onStateUpdated={refreshOverview} />
           ) : activeTab === 'vpn' ? (
-            <NetworkVpnView mode="vpn" state={overview.state} onStateUpdated={refreshOverview} />
+            <NetworkVpnView mode="vpn" state={overview.state} applianceSync={overview.applianceSync} onStateUpdated={refreshOverview} />
           ) : activeTab === 'protect' ? (
             <SecurityMonitorView mode="protect" state={overview.state} onStateUpdated={refreshOverview} />
           ) : activeTab === 'monitor' ? (

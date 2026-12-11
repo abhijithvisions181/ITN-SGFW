@@ -11,7 +11,7 @@ import type {
   SecureGateState,
 } from '../../engine/types.ts';
 import { compileNftablesRuleset } from '../../engine/firewall/nftables_compiler.ts';
-import { syncStateToLinuxAppliance } from './linux_applier.ts';
+import { type ApplianceSyncStatus, syncStateToLinuxAppliance } from './linux_applier.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const STATE_FILE = path.join(DATA_DIR, 'securegate-state.json');
@@ -418,7 +418,7 @@ export class ConfigStore {
     });
   }
 
-  commitMutation(
+  private applyMutationInternal(
     actor: string,
     role: string,
     sourceIp: string,
@@ -427,6 +427,7 @@ export class ConfigStore {
     target: string,
     summary: string,
     mutator: (draft: SecureGateState) => void,
+    fireBackgroundSync: boolean,
   ): { revision: ConfigRevision; state: SecureGateState } {
     const previousState = structuredClone(this.envelope.state);
     const draft = structuredClone(this.envelope.state);
@@ -486,7 +487,9 @@ export class ConfigStore {
       this.envelope.state = draft;
       this.envelope.snapshots[revId] = JSON.stringify(draft);
       this.persistAtomic();
-      void syncStateToLinuxAppliance(draft, actor);
+      if (fireBackgroundSync) {
+        void syncStateToLinuxAppliance(draft, actor);
+      }
 
       return { revision, state: draft };
     } catch (err) {
@@ -494,6 +497,34 @@ export class ConfigStore {
       this.envelope.state = previousState;
       throw err;
     }
+  }
+
+  commitMutation(
+    actor: string,
+    role: string,
+    sourceIp: string,
+    category: string,
+    action: string,
+    target: string,
+    summary: string,
+    mutator: (draft: SecureGateState) => void,
+  ): { revision: ConfigRevision; state: SecureGateState } {
+    return this.applyMutationInternal(actor, role, sourceIp, category, action, target, summary, mutator, true);
+  }
+
+  async commitMutationAndSync(
+    actor: string,
+    role: string,
+    sourceIp: string,
+    category: string,
+    action: string,
+    target: string,
+    summary: string,
+    mutator: (draft: SecureGateState) => void,
+  ): Promise<{ revision: ConfigRevision; state: SecureGateState; applianceSync: ApplianceSyncStatus }> {
+    const result = this.applyMutationInternal(actor, role, sourceIp, category, action, target, summary, mutator, false);
+    const applianceSync = await syncStateToLinuxAppliance(result.state, actor);
+    return { ...result, applianceSync };
   }
 
   rollbackToRevision(revisionId: string, actor: string, role: string, sourceIp: string): SecureGateState {

@@ -48,20 +48,20 @@ type configTargetSpec struct {
 }
 
 var allowlistedTargets = map[string]configTargetSpec{
-	"frr":               {Path: "/etc/frr/frr.conf", Unit: "frr", Validator: "frr", Mode: 0640, Required: false},
-	"kea_dhcp4":         {Path: "/etc/kea/kea-dhcp4.conf", Unit: "kea-dhcp4-server", Validator: "kea", Mode: 0640, Required: true},
-	"unbound":           {Path: "/etc/unbound/unbound.conf", Unit: "unbound", Validator: "unbound", Mode: 0640, Required: true},
-	"suricata_yaml":     {Path: "/etc/suricata/suricata.yaml", Unit: "suricata", Validator: "suricata", Mode: 0640, Required: true},
-	"suricata_rules":    {Path: "/var/lib/suricata/rules/securegate-custom.rules", Unit: "suricata", Validator: "suricata", Mode: 0640, Required: true},
-	"suricata_defaults": {Path: "/etc/default/suricata", Unit: "suricata", Validator: "", Mode: 0640, Required: true},
-	"clamav":            {Path: "/etc/clamav/clamd.conf", Unit: "clamav-daemon", Validator: "", Mode: 0640, Required: false},
-	"cicap":             {Path: "/etc/c-icap/c-icap.conf", Unit: "c-icap", Validator: "", Mode: 0640, Required: false},
-	"squidclamav":       {Path: "/etc/squidclamav.conf", Unit: "c-icap", Validator: "", Mode: 0640, Required: false},
-	"squid_tls_app":     {Path: "/etc/squid/conf.d/securegate-tls-app.conf", Unit: "squid", Validator: "squid", Mode: 0640, Required: true},
+	"frr":               {Path: "/etc/frr/frr.conf", Unit: "frr", Validator: "frr", Mode: 0644, Required: false},
+	"kea_dhcp4":         {Path: "/etc/kea/kea-dhcp4.conf", Unit: "kea-dhcp4-server", Validator: "kea", Mode: 0644, Required: true},
+	"unbound":           {Path: "/etc/unbound/unbound.conf", Unit: "unbound", Validator: "unbound", Mode: 0644, Required: true},
+	"suricata_yaml":     {Path: "/etc/suricata/suricata.yaml", Unit: "suricata", Validator: "suricata", Mode: 0644, Required: false},
+	"suricata_rules":    {Path: "/var/lib/suricata/rules/securegate-custom.rules", Unit: "suricata", Validator: "suricata", Mode: 0644, Required: false},
+	"suricata_defaults": {Path: "/etc/default/suricata", Unit: "suricata", Validator: "", Mode: 0644, Required: false},
+	"clamav":            {Path: "/etc/clamav/clamd.conf", Unit: "clamav-daemon", Validator: "", Mode: 0644, Required: false},
+	"cicap":             {Path: "/etc/c-icap/c-icap.conf", Unit: "c-icap", Validator: "", Mode: 0644, Required: false},
+	"squidclamav":       {Path: "/etc/squidclamav.conf", Unit: "c-icap", Validator: "", Mode: 0644, Required: false},
+	"squid_tls_app":     {Path: "/etc/squid/conf.d/securegate-tls-app.conf", Unit: "squid", Validator: "squid", Mode: 0644, Required: false},
 	"swanctl":           {Path: "/etc/swanctl/swanctl.conf", Unit: "strongswan", Validator: "", Mode: 0600, Required: false},
 	"openvpn":           {Path: "/etc/openvpn/server/server.conf", Unit: "openvpn-server@server", Validator: "", Mode: 0600, Required: false},
 	"wireguard":         {Path: "/etc/wireguard/wg0.conf", Unit: "wg-quick@wg0", Validator: "", Mode: 0600, Required: false},
-	"keepalived":        {Path: "/etc/keepalived/keepalived.conf", Unit: "keepalived", Validator: "keepalived", Mode: 0640, Required: false},
+	"keepalived":        {Path: "/etc/keepalived/keepalived.conf", Unit: "keepalived", Validator: "keepalived", Mode: 0644, Required: false},
 	"interfaces_cfg":    {Path: "/etc/network/interfaces.d/securegate-ifaces.conf", Unit: "", Validator: "", Mode: 0644, Required: true},
 }
 
@@ -75,7 +75,7 @@ func resolveTargetSpec(key string) (configTargetSpec, bool) {
 			return configTargetSpec{
 				Path:     "/var/lib/unbound/rpz/" + slug + ".rpz",
 				Unit:     "unbound",
-				Mode:     0640,
+				Mode:     0644,
 				Required: true,
 			}, true
 		}
@@ -86,8 +86,8 @@ func resolveTargetSpec(key string) (configTargetSpec, bool) {
 			return configTargetSpec{
 				Path:     "/etc/squid/categories/" + slug + ".domains",
 				Unit:     "squid",
-				Mode:     0640,
-				Required: true,
+				Mode:     0644,
+				Required: false,
 			}, true
 		}
 	}
@@ -123,11 +123,20 @@ type QosSpec struct {
 	Fwmark         int     `json:"fwmark"`
 }
 
+type IfaceSpec struct {
+	LinuxName string `json:"linux_name"`
+	NicType   string `json:"nic_type"`
+	Ipv4Cidr  string `json:"ipv4_cidr"`
+	Mtu       int    `json:"mtu"`
+	AdminUp   bool   `json:"admin_up"`
+}
+
 type ApplyBundleRequest struct {
 	RevisionID       string            `json:"revision_id"`
 	Actor            string            `json:"actor"`
 	NftScript        string            `json:"nft_script"`
 	Configs          map[string]string `json:"configs"`
+	Interfaces       []IfaceSpec       `json:"interfaces,omitempty"`
 	Vlans            []VlanSpec        `json:"vlans"`
 	Routes           []RouteSpec       `json:"routes"`
 	Qos              []QosSpec         `json:"qos"`
@@ -190,6 +199,17 @@ func validateIpv4(addr string) bool {
 }
 
 func validateBundleInputs(req *ApplyBundleRequest) error {
+	for _, ifc := range req.Interfaces {
+		if !reIfaceName.MatchString(ifc.LinuxName) {
+			return fmt.Errorf("invalid interface name: %s", ifc.LinuxName)
+		}
+		if ifc.Ipv4Cidr != "" && (!validateIpv4(ifc.Ipv4Cidr) || !strings.Contains(ifc.Ipv4Cidr, "/")) {
+			return fmt.Errorf("invalid IPv4 CIDR on interface %s: %s", ifc.LinuxName, ifc.Ipv4Cidr)
+		}
+		if ifc.Mtu != 0 && (ifc.Mtu < 576 || ifc.Mtu > 9000) {
+			return fmt.Errorf("invalid MTU %d on interface %s", ifc.Mtu, ifc.LinuxName)
+		}
+	}
 	for _, v := range req.Vlans {
 		if v.VlanID < 2 || v.VlanID > 4094 {
 			return fmt.Errorf("invalid VLAN ID %d for %s (must be 2-4094)", v.VlanID, v.LinuxName)
@@ -371,14 +391,93 @@ func restoreManagedFiles(backups []fileBackup) error {
 }
 
 func writeFileAtomic(targetPath, content string, mode os.FileMode) error {
-	if err := os.MkdirAll(filepath.Dir(targetPath), 0750); err != nil {
+	dirMode := os.FileMode(0755)
+	if mode == 0600 {
+		dirMode = 0750
+	}
+	if err := os.MkdirAll(filepath.Dir(targetPath), dirMode); err != nil {
 		return err
 	}
+	_ = os.Chmod(filepath.Dir(targetPath), dirMode)
 	tmpPath := targetPath + ".staging"
 	if err := os.WriteFile(tmpPath, []byte(content), mode); err != nil {
 		return err
 	}
+	_ = os.Chmod(tmpPath, mode)
 	return os.Rename(tmpPath, targetPath)
+}
+
+func chownIfUserExists(path string, userName string) {
+	u, err := user.Lookup(userName)
+	if err != nil {
+		return
+	}
+	uid, uErr := strconv.Atoi(u.Uid)
+	gid, gErr := strconv.Atoi(u.Gid)
+	if uErr == nil && gErr == nil {
+		_ = os.Chown(path, uid, gid)
+	}
+}
+
+func ensureServiceRuntimeDeps(req *ApplyBundleRequest) []string {
+	warnings := []string{}
+
+	// Ensure IPv4 forwarding is enabled in kernel for routing across LAN/VLAN/WAN
+	_ = os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1\n"), 0644)
+
+	// Kea DHCPv4 runtime directories (Kea drops privileges to _kea on Debian/Ubuntu)
+	for _, dir := range []string{"/var/lib/kea", "/run/kea"} {
+		_ = os.MkdirAll(dir, 0755)
+		chownIfUserExists(dir, "_kea")
+	}
+	_ = os.Chmod("/etc/kea", 0755)
+
+	// Suricata log & rules directories + baseline suricata.rules placeholder if suricata-update hasn't run yet
+	_ = os.MkdirAll("/var/log/securegate/suricata", 0755)
+	_ = os.Chmod("/var/log/securegate", 0755)
+	_ = os.Chmod("/var/log/securegate/suricata", 0755)
+	chownIfUserExists("/var/log/securegate/suricata", "suricata")
+	_ = os.MkdirAll("/var/lib/suricata/rules", 0755)
+	_ = os.Chmod("/var/lib/suricata", 0755)
+	_ = os.Chmod("/var/lib/suricata/rules", 0755)
+	chownIfUserExists("/var/lib/suricata/rules", "suricata")
+	baseRulesPath := "/var/lib/suricata/rules/suricata.rules"
+	if _, err := os.Stat(baseRulesPath); errors.Is(err, os.ErrNotExist) {
+		_ = os.WriteFile(baseRulesPath, []byte("# Placeholder created by securegate-configd until suricata-update populates rules\n"), 0644)
+	}
+
+	// ClamAV & c-icap runtime directories
+	_ = os.MkdirAll("/var/log/securegate/clamav", 0755)
+	_ = os.Chmod("/var/log/securegate/clamav", 0755)
+	chownIfUserExists("/var/log/securegate/clamav", "clamav")
+	_ = os.MkdirAll("/run/c-icap", 0755)
+	_ = os.MkdirAll("/var/run/c-icap", 0755)
+
+	// Ubuntu 26.04 compatibility: squidclamav package is replaced by libc-icap-mod-virus-scan (virus_scan.so)
+	if cicapCfg, hasCicap := req.Configs["cicap"]; hasCicap && strings.Contains(cicapCfg, "squidclamav.so") {
+		if _, err := os.Stat("/usr/lib/x86_64-linux-gnu/c_icap/squidclamav.so"); errors.Is(err, os.ErrNotExist) {
+			if _, vsErr := os.Stat("/usr/lib/x86_64-linux-gnu/c_icap/virus_scan.so"); vsErr == nil {
+				adapted := strings.ReplaceAll(cicapCfg, "Service squidclamav squidclamav.so", "Service antivirus virus_scan.so")
+				_ = writeFileAtomic("/etc/c-icap/c-icap.conf", adapted, 0644)
+				warnings = append(warnings, "c-icap: squidclamav.so not installed; adapted to virus_scan.so")
+			}
+		}
+	}
+
+	// Squid SSL-Bump cert DB initialization when TLS inspection is enabled
+	if squidCfg, hasSquid := req.Configs["squid_tls_app"]; hasSquid && strings.Contains(squidCfg, "security_file_certgen") {
+		sslDbDir := "/var/spool/squid/ssl_db"
+		if _, err := os.Stat(sslDbDir); errors.Is(err, os.ErrNotExist) {
+			if certgen := findBinary("/usr/lib/squid/security_file_certgen", "/usr/lib64/squid/security_file_certgen"); certgen != "" {
+				_ = os.MkdirAll("/var/spool/squid", 0755)
+				if initErr := runCmdChecked(certgen, "-c", "-s", sslDbDir, "-M", "16MB"); initErr == nil {
+					chownIfUserExists(sslDbDir, "proxy")
+				}
+			}
+		}
+	}
+
+	return warnings
 }
 
 func applyAtomicNft(script string) error {
@@ -460,6 +559,40 @@ func applyNetworkPrimitivesStrict(req *ApplyBundleRequest) ([]string, error) {
 	}
 
 	applied := []string{}
+
+	// 0. Ensure physical/bridge/bond interfaces are UP and apply explicitly configured IPs
+	for _, ifc := range req.Interfaces {
+		if ifc.NicType == "VLAN" {
+			continue
+		}
+		if ifc.NicType == "BRIDGE" && exec.Command(ipBin, "link", "show", "dev", ifc.LinuxName).Run() != nil {
+			if err := runCmdChecked(ipBin, "link", "add", "name", ifc.LinuxName, "type", "bridge"); err != nil {
+				return applied, err
+			}
+		} else if ifc.NicType == "BOND" && exec.Command(ipBin, "link", "show", "dev", ifc.LinuxName).Run() != nil {
+			if err := runCmdChecked(ipBin, "link", "add", "name", ifc.LinuxName, "type", "bond", "mode", "802.3ad"); err != nil {
+				return applied, err
+			}
+		}
+		if exec.Command(ipBin, "link", "show", "dev", ifc.LinuxName).Run() != nil {
+			continue
+		}
+		if ifc.Mtu >= 576 {
+			_ = runCmdChecked(ipBin, "link", "set", "dev", ifc.LinuxName, "mtu", strconv.Itoa(ifc.Mtu))
+		}
+		if ifc.Ipv4Cidr != "" {
+			if err := runCmdChecked(ipBin, "addr", "replace", ifc.Ipv4Cidr, "dev", ifc.LinuxName); err != nil {
+				return applied, err
+			}
+		}
+		if ifc.AdminUp {
+			if err := runCmdChecked(ipBin, "link", "set", "dev", ifc.LinuxName, "up"); err != nil {
+				return applied, err
+			}
+		}
+		applied = append(applied, "iface:"+ifc.LinuxName)
+	}
+
 	prevVlans := loadPreviousManagedVlans()
 	desiredMap := map[string]VlanSpec{}
 	for _, v := range req.Vlans {
@@ -478,8 +611,11 @@ func applyNetworkPrimitivesStrict(req *ApplyBundleRequest) ([]string, error) {
 		}
 	}
 
-	// 2. Create or update desired 802.1Q VLANs
+	// 2. Create or update desired 802.1Q VLANs (ensure parent NIC is UP first!)
 	for _, v := range req.Vlans {
+		if v.AdminUp {
+			_ = runCmdChecked(ipBin, "link", "set", "dev", v.ParentInterface, "up")
+		}
 		exists := exec.Command(ipBin, "link", "show", "dev", v.LinuxName).Run() == nil
 		if !exists {
 			if err := runCmdChecked(ipBin, "link", "add", "link", v.ParentInterface, "name", v.LinuxName, "type", "vlan", "id", strconv.Itoa(v.VlanID)); err != nil {
@@ -621,38 +757,28 @@ func reloadAllowlistedUnitsStrict(units map[string]bool, req *ApplyBundleRequest
 		}
 		if unit == "strongswan" {
 			if swanctl := findBinary("/usr/sbin/swanctl", "/sbin/swanctl"); swanctl != "" {
-				if err := exec.Command(swanctl, "--load-all").Run(); err != nil && isRequired {
+				if err := exec.Command(swanctl, "--load-all").Run(); err != nil {
 					failed = append(failed, "swanctl")
+					continue
 				}
 			}
 		}
-		if unit == "suricata" {
-			// Reload live Suricata rules or restart service if NFQUEUE/AF_PACKET mode switched
-			if err := runCmdChecked(systemctlBin, "restart", unit); err != nil {
-				failed = append(failed, unit)
-				if isRequired {
-					return reloaded, failed, fmt.Errorf("required security engine %s failed restart: %w", unit, err)
-				}
-				continue
-			}
-			reloaded = append(reloaded, "unit:"+unit)
-			continue
+		// Always restart Kea DHCPv4, Unbound, and Suricata so newly created VLAN netdevs/IPs are bound immediately
+		action := "reload-or-restart"
+		if unit == "kea-dhcp4-server" || unit == "unbound" || unit == "suricata" {
+			action = "restart"
 		}
-
-		if err := runCmdChecked(systemctlBin, "reload-or-restart", unit); err != nil {
+		if err := runCmdChecked(systemctlBin, action, unit); err != nil {
 			failed = append(failed, unit)
 			if isRequired {
-				return reloaded, failed, fmt.Errorf("required daemon %s failed reload-or-restart: %w", unit, err)
+				return reloaded, failed, fmt.Errorf("required daemon %s failed %s: %w", unit, action, err)
 			}
 			continue
 		}
 		reloaded = append(reloaded, "unit:"+unit)
 	}
 
-	if len(failed) > 0 {
-		return reloaded, failed, fmt.Errorf("one or more daemons failed reload: %s", strings.Join(failed, ", "))
-	}
-	return reloaded, nil, nil
+	return reloaded, failed, nil
 }
 
 func handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -739,18 +865,11 @@ func handleApplyBundle(w http.ResponseWriter, r *http.Request) {
 	applyMutex.Lock()
 	defer applyMutex.Unlock()
 
-	// 1. Pre-flight syntax & parameter validation before any disk or kernel change
+	// 1. Pre-flight parameter validation before any disk or kernel change
 	if err := validateBundleInputs(&req); err != nil {
 		w.WriteHeader(http.StatusUnprocessableEntity)
 		_ = json.NewEncoder(w).Encode(ApplyResponse{
 			Success: false, RevisionID: req.RevisionID, FailedTargets: []string{"validation"}, Message: err.Error(),
-		})
-		return
-	}
-	if err := validateNftSyntax(req.NftScript); err != nil {
-		w.WriteHeader(http.StatusUnprocessableEntity)
-		_ = json.NewEncoder(w).Encode(ApplyResponse{
-			Success: false, RevisionID: req.RevisionID, FailedTargets: []string{"nftables"}, Message: err.Error(),
 		})
 		return
 	}
@@ -789,8 +908,9 @@ func handleApplyBundle(w http.ResponseWriter, r *http.Request) {
 		return ok
 	}
 
-	// 3. Stage & write all allowlisted config files atomically
+	// 3. Stage & write all allowlisted config files atomically + ensure runtime dirs
 	applied := []string{}
+	warnings := []string{}
 	unitsToReload := map[string]bool{}
 	writtenSpecs := []struct {
 		key  string
@@ -819,26 +939,9 @@ func handleApplyBundle(w http.ResponseWriter, r *http.Request) {
 			}{key: key, spec: spec})
 		}
 	}
+	warnings = append(warnings, ensureServiceRuntimeDeps(&req)...)
 
-	// 4. Service-specific binary validation (unbound-checkconf, suricata -T, squid -k parse, kea-dhcp4 -t, keepalived -t)
-	validatedValidators := map[string]bool{}
-	for _, ws := range writtenSpecs {
-		if validatedValidators[ws.spec.Validator] {
-			continue
-		}
-		if err := validateServiceFileBinary(ws.spec.Validator, ws.spec.Path, &req); err != nil {
-			rb := rollbackAll()
-			w.WriteHeader(http.StatusUnprocessableEntity)
-			_ = json.NewEncoder(w).Encode(ApplyResponse{
-				Success: false, RevisionID: req.RevisionID, RolledBack: rb, FailedTargets: []string{ws.key},
-				Message: err.Error(),
-			})
-			return
-		}
-		validatedValidators[ws.spec.Validator] = true
-	}
-
-	// 5. Commit kernel network primitives (VLANs, routes, tc HTB + fw filters)
+	// 4. Commit kernel network primitives FIRST so VLAN netdevs (e.g. enp7s0.30) exist before Kea/Unbound/nftables validate & bind
 	netApplied, netErr := applyNetworkPrimitivesStrict(&req)
 	applied = append(applied, netApplied...)
 	if netErr != nil {
@@ -851,42 +954,82 @@ func handleApplyBundle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 6. Apply nftables atomically
+	// 5. Service-specific binary validation (kea-dhcp4 -t, unbound-checkconf, suricata -T, squid -k parse, keepalived -t)
+	validatedValidators := map[string]bool{}
+	for _, ws := range writtenSpecs {
+		if validatedValidators[ws.spec.Validator] {
+			continue
+		}
+		validatedValidators[ws.spec.Validator] = true
+		if err := validateServiceFileBinary(ws.spec.Validator, ws.spec.Path, &req); err != nil {
+			if ws.spec.Required {
+				rb := rollbackAll()
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				_ = json.NewEncoder(w).Encode(ApplyResponse{
+					Success: false, RevisionID: req.RevisionID, RolledBack: rb, FailedTargets: []string{ws.key}, Warnings: warnings,
+					Message: err.Error(),
+				})
+				return
+			}
+			// Auxiliary / optional unit validation failure must not roll back core VLAN/DHCP/nftables
+			delete(unitsToReload, ws.spec.Unit)
+			warnings = append(warnings, fmt.Sprintf("%s skipped (%v)", ws.spec.Unit, err))
+		}
+	}
+
+	// 6. Validate & apply nftables atomically
+	if err := validateNftSyntax(req.NftScript); err != nil {
+		rb := rollbackAll()
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_ = json.NewEncoder(w).Encode(ApplyResponse{
+			Success: false, RevisionID: req.RevisionID, RolledBack: rb, FailedTargets: []string{"nftables"}, Warnings: warnings,
+			Message: err.Error(),
+		})
+		return
+	}
 	if err := applyAtomicNft(req.NftScript); err != nil {
 		rb := rollbackAll()
 		w.WriteHeader(http.StatusInternalServerError)
 		_ = json.NewEncoder(w).Encode(ApplyResponse{
-			Success: false, RevisionID: req.RevisionID, RolledBack: rb, FailedTargets: []string{"nftables"},
+			Success: false, RevisionID: req.RevisionID, RolledBack: rb, FailedTargets: []string{"nftables"}, Warnings: warnings,
 			Message: err.Error(),
 		})
 		return
 	}
 	applied = append(applied, "nftables")
 
-	// 7. Transactional systemd daemon reloads
+	// 7. Transactional systemd daemon restarts/reloads (core Kea + Unbound are required; optional units warn cleanly)
 	unitApplied, failedUnits, reloadErr := reloadAllowlistedUnitsStrict(unitsToReload, &req)
 	applied = append(applied, unitApplied...)
 	if reloadErr != nil {
 		rb := rollbackAll()
-		// Best-effort restore previous daemon states
 		_, _, _ = reloadAllowlistedUnitsStrict(unitsToReload, &req)
 		w.WriteHeader(http.StatusInternalServerError)
 		_ = json.NewEncoder(w).Encode(ApplyResponse{
-			Success: false, RevisionID: req.RevisionID, RolledBack: rb, FailedTargets: failedUnits,
-			Message: fmt.Sprintf("Transactional rollback executed after daemon reload failure: %v", reloadErr),
+			Success: false, RevisionID: req.RevisionID, RolledBack: rb, FailedTargets: failedUnits, Warnings: warnings,
+			Message: fmt.Sprintf("Transactional rollback executed after required daemon failure: %v", reloadErr),
 		})
 		return
+	}
+	for _, fu := range failedUnits {
+		warnings = append(warnings, fmt.Sprintf("auxiliary daemon %s did not reload cleanly", fu))
 	}
 
 	sum := sha256.Sum256([]byte(req.NftScript))
 	w.Header().Set("Content-Type", "application/json")
+	msg := fmt.Sprintf("Committed and verified revision %s across %d OS targets", req.RevisionID, len(applied))
+	if len(warnings) > 0 {
+		msg = fmt.Sprintf("%s (%d warning(s): %s)", msg, len(warnings), strings.Join(warnings, "; "))
+	}
 	_ = json.NewEncoder(w).Encode(ApplyResponse{
 		Success:         true,
 		RevisionID:      req.RevisionID,
 		Digest:          hex.EncodeToString(sum[:]),
 		RolledBack:      false,
 		AppliedServices: applied,
-		Message:         fmt.Sprintf("Committed and verified revision %s across %d OS targets", req.RevisionID, len(applied)),
+		FailedTargets:   failedUnits,
+		Warnings:        warnings,
+		Message:         msg,
 	})
 }
 

@@ -56,7 +56,9 @@ import {
   mapDiscoveredNicsToInterfaces,
   parseSysfsDiscoveredNics,
   readLiveConntrackConnections,
+  readLiveKeaLeaseCounts,
   readLiveSuricataEvents,
+  reconcileStateForHardwareNics,
   runAllowlistedHostDiagnostic,
 } from './management/configd/linux_telemetry.ts';
 import type { AdminRole, AiProviderPreference, FirewallRule, NatRule } from './engine/types.ts';
@@ -228,7 +230,18 @@ app.get('/api/v1/system/overview', requireAuth, requirePermission('READ_ALL'), (
   const hasLinuxNft = fs.existsSync('/usr/sbin/nft') || fs.existsSync('/sbin/nft');
   const liveConns = hasConfigdSock ? readLiveConntrackConnections(state) : null;
   const liveEvents = hasConfigdSock ? readLiveSuricataEvents() : null;
-  const effectiveState = liveEvents ? { ...state, securityEvents: liveEvents } : state;
+  const liveLeaseCounts = hasConfigdSock ? readLiveKeaLeaseCounts(state.dhcpScopes) : null;
+  const effectiveScopes = hasConfigdSock
+    ? state.dhcpScopes.map((s) => ({
+        ...s,
+        activeLeases: liveLeaseCounts?.[s.id] ?? 0,
+      }))
+    : state.dhcpScopes;
+  const effectiveState = {
+    ...state,
+    ...(liveEvents ? { securityEvents: liveEvents } : {}),
+    dhcpScopes: effectiveScopes,
+  };
   const totalRxMbps = Number(state.interfaces.reduce((acc, i) => acc + i.rxMbps, 0).toFixed(1));
   const totalTxMbps = Number(state.interfaces.reduce((acc, i) => acc + i.txMbps, 0).toFixed(1));
 
@@ -319,7 +332,7 @@ app.post('/api/v1/system/apply-os', requireAuth, requirePermission('WRITE_SYSTEM
   res.json({ syncStatus, state: configStore.getState() });
 });
 
-app.post('/api/v1/network/rescan-hardware', requireAuth, requirePermission('WRITE_NETWORK'), (req: AuthenticatedRequest, res) => {
+app.post('/api/v1/network/rescan-hardware', requireAuth, requirePermission('WRITE_NETWORK'), async (req: AuthenticatedRequest, res) => {
   const sockExists = fs.existsSync(process.env.SECUREGATE_CONFIGD_SOCKET || '/run/securegate/configd.sock');
   const discovered = parseSysfsDiscoveredNics();
   const isBareMetalOrMultiNic = sockExists || process.env.SECUREGATE_HARDWARE_AUTOSCAN === '1' || discovered.length >= 2;
@@ -336,22 +349,24 @@ app.post('/api/v1/network/rescan-hardware', requireAuth, requirePermission('WRIT
     return;
   }
 
-  const result = configStore.commitMutation(
+  const result = await configStore.commitMutationAndSync(
     req.session!.username,
     req.session!.role,
     req.ip || 'unknown',
     'NETWORK',
     'RESCAN_HARDWARE_NICS',
     'sysfs:/sys/class/net',
-    `Scanned ${discovered.length} physical PCI network interfaces via sysfs`,
+    `Scanned ${discovered.length} physical PCI network interfaces via sysfs and reconciled appliance routes/NAT/HA`,
     (draft) => {
       draft.interfaces = mapDiscoveredNicsToInterfaces(discovered, draft.interfaces);
+      reconcileStateForHardwareNics(draft);
     },
   );
   res.json({
     simulated: false,
     discoveredCount: discovered.length,
     discovered,
+    applianceSync: result.applianceSync,
     message: `Detected and synchronized ${discovered.length} physical PCI network ports from /sys/class/net.`,
     state: result.state,
   });
@@ -841,7 +856,7 @@ app.delete('/api/v1/nat/rules/:id', requireAuth, requirePermission('WRITE_NETWOR
   res.json(result);
 });
 
-app.post('/api/v1/network/bond-bridge', requireAuth, requirePermission('WRITE_NETWORK'), (req: AuthenticatedRequest, res) => {
+app.post('/api/v1/network/bond-bridge', requireAuth, requirePermission('WRITE_NETWORK'), async (req: AuthenticatedRequest, res) => {
   const { linuxName, nicType, displayName, ipv4Cidr, zoneId } = req.body as {
     linuxName?: string;
     nicType?: 'BRIDGE' | 'BOND';
@@ -854,7 +869,11 @@ app.post('/api/v1/network/bond-bridge', requireAuth, requirePermission('WRITE_NE
     return;
   }
   const type = nicType === 'BOND' ? 'BOND' : 'BRIDGE';
-  const result = configStore.commitMutation(
+  if (configStore.getState().interfaces.some((i) => i.linuxName === linuxName)) {
+    res.status(409).json({ error: `Interface ${linuxName} already exists.` });
+    return;
+  }
+  const result = await configStore.commitMutationAndSync(
     req.session!.username,
     req.session!.role,
     req.ip || 'unknown',
@@ -863,9 +882,6 @@ app.post('/api/v1/network/bond-bridge', requireAuth, requirePermission('WRITE_NE
     linuxName,
     `Created ${type} interface ${linuxName} (${ipv4Cidr})`,
     (draft) => {
-      if (draft.interfaces.some((i) => i.linuxName === linuxName)) {
-        throw new Error(`Interface ${linuxName} already exists.`);
-      }
       draft.interfaces.push({
         id: `if-${type.toLowerCase()}-${Date.now()}`,
         linuxName,
@@ -888,7 +904,7 @@ app.post('/api/v1/network/bond-bridge', requireAuth, requirePermission('WRITE_NE
   res.status(201).json(result);
 });
 
-app.patch('/api/v1/network/zones/:id', requireAuth, requirePermission('WRITE_NETWORK'), (req: AuthenticatedRequest, res) => {
+app.patch('/api/v1/network/zones/:id', requireAuth, requirePermission('WRITE_NETWORK'), async (req: AuthenticatedRequest, res) => {
   const { id } = req.params;
   const { allowDeviceManagement, allowSsh, allowPing } = req.body as {
     allowDeviceManagement?: boolean;
@@ -900,7 +916,7 @@ app.patch('/api/v1/network/zones/:id', requireAuth, requirePermission('WRITE_NET
     res.status(404).json({ error: 'Security zone not found.' });
     return;
   }
-  const result = configStore.commitMutation(
+  const result = await configStore.commitMutationAndSync(
     req.session!.username,
     req.session!.role,
     req.ip || 'unknown',
@@ -966,7 +982,7 @@ app.get('/api/v1/monitor/connections', requireAuth, requirePermission('READ_ALL'
   });
 });
 
-app.post('/api/v1/network/dhcp', requireAuth, requirePermission('WRITE_NETWORK'), (req: AuthenticatedRequest, res) => {
+app.post('/api/v1/network/dhcp', requireAuth, requirePermission('WRITE_NETWORK'), async (req: AuthenticatedRequest, res) => {
   const { name, interfaceName, subnetCidr, rangeStart, rangeEnd, gateway, dnsServers } = req.body as {
     name?: string;
     interfaceName?: string;
@@ -991,19 +1007,25 @@ app.post('/api/v1/network/dhcp', requireAuth, requirePermission('WRITE_NETWORK')
     res.status(400).json({ error: 'Valid Kea DHCP scope name, subnet CIDR, pool range, and gateway are required.' });
     return;
   }
-  const result = configStore.commitMutation(
+  const cleanIface = interfaceName.trim();
+  const targetIface = configStore.getState().interfaces.find((i) => i.linuxName === cleanIface);
+  if (!targetIface) {
+    res.status(400).json({ error: `Interface ${cleanIface} does not exist. Select an existing physical or VLAN interface.` });
+    return;
+  }
+  const result = await configStore.commitMutationAndSync(
     req.session!.username,
     req.session!.role,
     req.ip || 'unknown',
     'DHCP',
     'CREATE_DHCP_SCOPE',
     name.trim(),
-    `Added Kea DHCPv4 scope "${name.trim()}" (${subnetCidr})`,
+    `Added Kea DHCPv4 scope "${name.trim()}" (${subnetCidr}) on ${cleanIface}`,
     (draft) => {
       draft.dhcpScopes.push({
         id: `dhcp-${Date.now()}`,
         name: name.trim(),
-        interfaceName: interfaceName.trim(),
+        interfaceName: cleanIface,
         subnetCidr: subnetCidr.trim(),
         rangeStart: rangeStart.trim(),
         rangeEnd: rangeEnd.trim(),
@@ -1018,14 +1040,14 @@ app.post('/api/v1/network/dhcp', requireAuth, requirePermission('WRITE_NETWORK')
   res.status(201).json(result);
 });
 
-app.patch('/api/v1/network/dhcp/:id', requireAuth, requirePermission('WRITE_NETWORK'), (req: AuthenticatedRequest, res) => {
+app.patch('/api/v1/network/dhcp/:id', requireAuth, requirePermission('WRITE_NETWORK'), async (req: AuthenticatedRequest, res) => {
   const { id } = req.params;
   const existing = configStore.getState().dhcpScopes.find((s) => s.id === id);
   if (!existing) {
     res.status(404).json({ error: 'DHCP scope not found.' });
     return;
   }
-  const result = configStore.commitMutation(
+  const result = await configStore.commitMutationAndSync(
     req.session!.username,
     req.session!.role,
     req.ip || 'unknown',
@@ -1041,14 +1063,14 @@ app.patch('/api/v1/network/dhcp/:id', requireAuth, requirePermission('WRITE_NETW
   res.json(result);
 });
 
-app.delete('/api/v1/network/dhcp/:id', requireAuth, requirePermission('WRITE_NETWORK'), (req: AuthenticatedRequest, res) => {
+app.delete('/api/v1/network/dhcp/:id', requireAuth, requirePermission('WRITE_NETWORK'), async (req: AuthenticatedRequest, res) => {
   const { id } = req.params;
   const existing = configStore.getState().dhcpScopes.find((s) => s.id === id);
   if (!existing) {
     res.status(404).json({ error: 'DHCP scope not found.' });
     return;
   }
-  const result = configStore.commitMutation(
+  const result = await configStore.commitMutationAndSync(
     req.session!.username,
     req.session!.role,
     req.ip || 'unknown',
@@ -1067,7 +1089,7 @@ app.delete('/api/v1/network/dhcp/:id', requireAuth, requirePermission('WRITE_NET
 // 5. NETWORK, ROUTING, DHCP, DNS, SECURITY, VPN, QOS, HA MUTATIONS
 // ---------------------------------------------------------------------------
 
-app.post('/api/v1/network/vlan', requireAuth, requirePermission('WRITE_NETWORK'), (req: AuthenticatedRequest, res) => {
+app.post('/api/v1/network/vlan', requireAuth, requirePermission('WRITE_NETWORK'), async (req: AuthenticatedRequest, res) => {
   const { parentInterface, vlanId, displayName, ipv4Cidr, zoneId } = req.body as {
     parentInterface?: string;
     vlanId?: number;
@@ -1075,35 +1097,50 @@ app.post('/api/v1/network/vlan', requireAuth, requirePermission('WRITE_NETWORK')
     ipv4Cidr?: string;
     zoneId?: string;
   };
-  if (!parentInterface || !vlanId || vlanId < 2 || vlanId > 4094 || !ipv4Cidr || !isValidNetworkExpr(ipv4Cidr)) {
+  const numericVlanId = Number(vlanId);
+  if (!parentInterface || !Number.isInteger(numericVlanId) || numericVlanId < 2 || numericVlanId > 4094 || !ipv4Cidr || !isValidNetworkExpr(ipv4Cidr)) {
     res.status(400).json({ error: 'Invalid VLAN parameters (VLAN ID 2-4094 and valid IPv4 CIDR required).' });
     return;
   }
-  const linuxName = `${parentInterface}.${vlanId}`;
-  const result = configStore.commitMutation(
+  const currentIfaces = configStore.getState().interfaces;
+  const parent = currentIfaces.find((i) => i.linuxName === parentInterface);
+  if (!parent) {
+    res.status(400).json({ error: `Parent interface ${parentInterface} does not exist on this appliance.` });
+    return;
+  }
+  const linuxName = `${parentInterface}.${numericVlanId}`;
+  if (currentIfaces.some((i) => i.linuxName === linuxName)) {
+    res.status(409).json({ error: `VLAN interface ${linuxName} already exists.` });
+    return;
+  }
+  const result = await configStore.commitMutationAndSync(
     req.session!.username,
     req.session!.role,
     req.ip || 'unknown',
     'NETWORK',
     'CREATE_VLAN',
     linuxName,
-    `Created 802.1Q VLAN ${linuxName} (${ipv4Cidr})`,
+    `Created 802.1Q VLAN ${linuxName} (${ipv4Cidr.trim()})`,
     (draft) => {
+      const draftParent = draft.interfaces.find((i) => i.linuxName === parentInterface);
+      if (draftParent && !draftParent.adminUp) {
+        draftParent.adminUp = true;
+      }
       draft.interfaces.push({
-        id: `if-vlan-${vlanId}-${Date.now()}`,
+        id: `if-vlan-${numericVlanId}-${Date.now()}`,
         linuxName,
-        displayName: displayName || `VLAN ${vlanId}`,
+        displayName: (displayName || `VLAN ${numericVlanId}`).trim(),
         zoneId: zoneId || 'z-lan',
         nicType: 'VLAN',
         driver: '8021q',
-        macAddress: '00:1b:21:bb:4a:02',
+        macAddress: parent.macAddress,
         addressMode: 'STATIC',
-        ipv4Cidr,
-        mtu: 1500,
-        linkSpeedMbps: 1000,
+        ipv4Cidr: ipv4Cidr.trim(),
+        mtu: parent.mtu || 1500,
+        linkSpeedMbps: parent.linkSpeedMbps || 1000,
         adminUp: true,
-        linkUp: true,
-        vlanId,
+        linkUp: parent.linkUp,
+        vlanId: numericVlanId,
         parentInterface,
         rxMbps: 0,
         txMbps: 0,
@@ -1113,7 +1150,7 @@ app.post('/api/v1/network/vlan', requireAuth, requirePermission('WRITE_NETWORK')
   res.status(201).json(result);
 });
 
-app.post('/api/v1/network/routes', requireAuth, requirePermission('WRITE_NETWORK'), (req: AuthenticatedRequest, res) => {
+app.post('/api/v1/network/routes', requireAuth, requirePermission('WRITE_NETWORK'), async (req: AuthenticatedRequest, res) => {
   const { destinationCidr, gateway, interfaceName, metric } = req.body as {
     destinationCidr?: string;
     gateway?: string;
@@ -1124,7 +1161,17 @@ app.post('/api/v1/network/routes', requireAuth, requirePermission('WRITE_NETWORK
     res.status(400).json({ error: 'Valid destination CIDR and gateway IP required.' });
     return;
   }
-  const result = configStore.commitMutation(
+  const state = configStore.getState();
+  const fallbackIface =
+    state.interfaces.find((i) => i.zoneId === 'z-lan' && i.adminUp)?.linuxName ||
+    state.interfaces.find((i) => i.adminUp)?.linuxName ||
+    state.interfaces[0]?.linuxName ||
+    'eth0';
+  const chosenIface = interfaceName && state.interfaces.some((i) => i.linuxName === interfaceName)
+    ? interfaceName
+    : fallbackIface;
+
+  const result = await configStore.commitMutationAndSync(
     req.session!.username,
     req.session!.role,
     req.ip || 'unknown',
@@ -1135,9 +1182,9 @@ app.post('/api/v1/network/routes', requireAuth, requirePermission('WRITE_NETWORK
     (draft) => {
       draft.staticRoutes.push({
         id: `rt-${Date.now()}`,
-        destinationCidr,
-        gateway,
-        interfaceName: interfaceName || 'eth0',
+        destinationCidr: destinationCidr.trim(),
+        gateway: gateway.trim(),
+        interfaceName: chosenIface,
         metric: Number(metric) || 10,
         routingTable: 'main',
         enabled: true,
@@ -1147,14 +1194,14 @@ app.post('/api/v1/network/routes', requireAuth, requirePermission('WRITE_NETWORK
   res.status(201).json(result);
 });
 
-app.patch('/api/v1/network/routes/:id/toggle', requireAuth, requirePermission('WRITE_NETWORK'), (req: AuthenticatedRequest, res) => {
+app.patch('/api/v1/network/routes/:id/toggle', requireAuth, requirePermission('WRITE_NETWORK'), async (req: AuthenticatedRequest, res) => {
   const { id } = req.params;
   const existing = configStore.getState().staticRoutes.find((r) => r.id === id);
   if (!existing) {
     res.status(404).json({ error: 'Static route not found.' });
     return;
   }
-  const result = configStore.commitMutation(
+  const result = await configStore.commitMutationAndSync(
     req.session!.username,
     req.session!.role,
     req.ip || 'unknown',
@@ -1170,14 +1217,14 @@ app.patch('/api/v1/network/routes/:id/toggle', requireAuth, requirePermission('W
   res.json(result);
 });
 
-app.delete('/api/v1/network/routes/:id', requireAuth, requirePermission('WRITE_NETWORK'), (req: AuthenticatedRequest, res) => {
+app.delete('/api/v1/network/routes/:id', requireAuth, requirePermission('WRITE_NETWORK'), async (req: AuthenticatedRequest, res) => {
   const { id } = req.params;
   const existing = configStore.getState().staticRoutes.find((r) => r.id === id);
   if (!existing) {
     res.status(404).json({ error: 'Static route not found.' });
     return;
   }
-  const result = configStore.commitMutation(
+  const result = await configStore.commitMutationAndSync(
     req.session!.username,
     req.session!.role,
     req.ip || 'unknown',
@@ -1192,7 +1239,7 @@ app.delete('/api/v1/network/routes/:id', requireAuth, requirePermission('WRITE_N
   res.json(result);
 });
 
-app.patch('/api/v1/network/interfaces/:id', requireAuth, requirePermission('WRITE_NETWORK'), (req: AuthenticatedRequest, res) => {
+app.patch('/api/v1/network/interfaces/:id', requireAuth, requirePermission('WRITE_NETWORK'), async (req: AuthenticatedRequest, res) => {
   const { id } = req.params;
   const { zoneId, ipv4Cidr, mtu, adminUp } = req.body as {
     zoneId?: string;
@@ -1200,7 +1247,7 @@ app.patch('/api/v1/network/interfaces/:id', requireAuth, requirePermission('WRIT
     mtu?: number;
     adminUp?: boolean;
   };
-  if (ipv4Cidr && !isValidNetworkExpr(ipv4Cidr)) {
+  if (ipv4Cidr !== undefined && ipv4Cidr.trim() !== '' && !isValidNetworkExpr(ipv4Cidr)) {
     res.status(400).json({ error: 'Invalid IPv4 CIDR address.' });
     return;
   }
@@ -1213,7 +1260,7 @@ app.patch('/api/v1/network/interfaces/:id', requireAuth, requirePermission('WRIT
     res.status(404).json({ error: 'Interface not found.' });
     return;
   }
-  const result = configStore.commitMutation(
+  const result = await configStore.commitMutationAndSync(
     req.session!.username,
     req.session!.role,
     req.ip || 'unknown',
@@ -1225,7 +1272,11 @@ app.patch('/api/v1/network/interfaces/:id', requireAuth, requirePermission('WRIT
       const target = draft.interfaces.find((i) => i.id === id);
       if (!target) return;
       if (zoneId) target.zoneId = zoneId;
-      if (ipv4Cidr) target.ipv4Cidr = ipv4Cidr.trim();
+      if (ipv4Cidr !== undefined) {
+        const cleanCidr = ipv4Cidr.trim();
+        target.ipv4Cidr = cleanCidr;
+        target.addressMode = cleanCidr ? 'STATIC' : 'DHCP';
+      }
       if (mtu !== undefined) target.mtu = Number(mtu);
       if (adminUp !== undefined) {
         target.adminUp = Boolean(adminUp);
@@ -1236,7 +1287,7 @@ app.patch('/api/v1/network/interfaces/:id', requireAuth, requirePermission('WRIT
   res.json(result);
 });
 
-app.delete('/api/v1/network/interfaces/:id', requireAuth, requirePermission('WRITE_NETWORK'), (req: AuthenticatedRequest, res) => {
+app.delete('/api/v1/network/interfaces/:id', requireAuth, requirePermission('WRITE_NETWORK'), async (req: AuthenticatedRequest, res) => {
   const { id } = req.params;
   const existing = configStore.getState().interfaces.find((i) => i.id === id);
   if (!existing) {
@@ -1247,7 +1298,7 @@ app.delete('/api/v1/network/interfaces/:id', requireAuth, requirePermission('WRI
     res.status(400).json({ error: 'Physical Ethernet/SFP+ NICs cannot be deleted; toggle Admin State instead.' });
     return;
   }
-  const result = configStore.commitMutation(
+  const result = await configStore.commitMutationAndSync(
     req.session!.username,
     req.session!.role,
     req.ip || 'unknown',
@@ -1257,6 +1308,7 @@ app.delete('/api/v1/network/interfaces/:id', requireAuth, requirePermission('WRI
     `Deleted ${existing.nicType} interface ${existing.linuxName}`,
     (draft) => {
       draft.interfaces = draft.interfaces.filter((i) => i.id !== id);
+      draft.dhcpScopes = draft.dhcpScopes.filter((s) => s.interfaceName !== existing.linuxName);
     },
   );
   res.json(result);
@@ -1411,7 +1463,7 @@ app.post('/api/v1/network/services', requireAuth, requirePermission('WRITE_NETWO
   res.status(201).json(result);
 });
 
-app.patch('/api/v1/network/dns', requireAuth, requirePermission('WRITE_NETWORK'), (req: AuthenticatedRequest, res) => {
+app.patch('/api/v1/network/dns', requireAuth, requirePermission('WRITE_NETWORK'), async (req: AuthenticatedRequest, res) => {
   const { dnsOverTls, newRecord } = req.body as {
     dnsOverTls?: boolean;
     newRecord?: { hostname: string; recordType: 'A' | 'AAAA' | 'CNAME'; value: string };
@@ -1420,7 +1472,7 @@ app.patch('/api/v1/network/dns', requireAuth, requirePermission('WRITE_NETWORK')
     res.status(400).json({ error: 'Valid hostname and IP/target required for DNS record.' });
     return;
   }
-  const result = configStore.commitMutation(
+  const result = await configStore.commitMutationAndSync(
     req.session!.username,
     req.session!.role,
     req.ip || 'unknown',
@@ -2763,20 +2815,21 @@ async function startServer() {
   if (sockExists || process.env.SECUREGATE_HARDWARE_AUTOSCAN === '1') {
     const discovered = parseSysfsDiscoveredNics();
     if (discovered.length > 0) {
-      configStore.commitMutation(
+      await configStore.commitMutationAndSync(
         'system',
         'Super Administrator',
         '127.0.0.1',
         'NETWORK',
         'BOOT_SYSFS_SCAN',
         'sysfs:/sys/class/net',
-        `Synchronized ${discovered.length} hardware PCI NICs on appliance startup`,
+        `Synchronized ${discovered.length} hardware PCI NICs and reconciled appliance state on startup`,
         (draft) => {
           draft.interfaces = mapDiscoveredNicsToInterfaces(discovered, draft.interfaces);
+          reconcileStateForHardwareNics(draft);
         },
       );
     } else {
-      void syncStateToLinuxAppliance(configStore.getState(), 'system-boot');
+      await syncStateToLinuxAppliance(configStore.getState(), 'system-boot');
     }
   } else {
     void syncStateToLinuxAppliance(configStore.getState(), 'system-boot');

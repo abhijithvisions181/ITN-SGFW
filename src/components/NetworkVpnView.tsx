@@ -1,15 +1,47 @@
 import React, { useEffect, useState } from 'react';
-import { Download, FileCode2, Globe, Lock, Network, Plus, Power, RefreshCw, Route, Trash2 } from 'lucide-react';
-import { api } from '../api/client';
+import { AlertTriangle, Check, Download, Edit3, FileCode2, Globe, Lock, Network, Plus, Power, RefreshCw, Route, Trash2, X } from 'lucide-react';
+import { api, type ApplianceSyncStatus } from '../api/client';
 import type { SecureGateState } from '../../engine/types';
 
 interface NetworkVpnViewProps {
   mode: 'network' | 'vpn';
   state: SecureGateState;
+  applianceSync?: ApplianceSyncStatus;
   onStateUpdated: () => Promise<void>;
 }
 
-export function NetworkVpnView({ mode, state, onStateUpdated }: NetworkVpnViewProps) {
+function deriveDhcpDefaults(cidr: string): { subnetCidr: string; rangeStart: string; rangeEnd: string; gateway: string } | null {
+  const match = cidr.trim().match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)\/(\d+)$/);
+  if (!match) return null;
+  const [, a, b, c, d, prefixStr] = match;
+  const octets = [Number(a), Number(b), Number(c), Number(d)];
+  const prefix = Number(prefixStr);
+  if (octets.some((o) => o < 0 || o > 255) || prefix < 8 || prefix > 30) return null;
+  const hostIp = `${a}.${b}.${c}.${d}`;
+  if (prefix === 24) {
+    return {
+      subnetCidr: `${a}.${b}.${c}.0/24`,
+      rangeStart: `${a}.${b}.${c}.50`,
+      rangeEnd: `${a}.${b}.${c}.200`,
+      gateway: hostIp,
+    };
+  }
+  const ipNum = ((octets[0] << 24) | (octets[1] << 16) | (octets[2] << 8) | octets[3]) >>> 0;
+  const mask = (~0 << (32 - prefix)) >>> 0;
+  const netNum = (ipNum & mask) >>> 0;
+  const bcastNum = (netNum | (~mask >>> 0)) >>> 0;
+  const toStr = (n: number) => `${(n >>> 24) & 255}.${(n >>> 16) & 255}.${(n >>> 8) & 255}.${n & 255}`;
+  const startNum = Math.min(netNum + 20, bcastNum - 2);
+  const endNum = Math.max(startNum, bcastNum - 10);
+  return {
+    subnetCidr: `${toStr(netNum)}/${prefix}`,
+    rangeStart: toStr(startNum),
+    rangeEnd: toStr(endNum),
+    gateway: hostIp,
+  };
+}
+
+export function NetworkVpnView({ mode, state, applianceSync, onStateUpdated }: NetworkVpnViewProps) {
   const [netTab, setNetTab] = useState<'interfaces' | 'routing' | 'dhcp_dns' | 'objects'>('interfaces');
   const [vpnTab, setVpnTab] = useState<'ipsec' | 'remote' | 'configs'>('ipsec');
   const [busy, setBusy] = useState(false);
@@ -20,14 +52,27 @@ export function NetworkVpnView({ mode, state, onStateUpdated }: NetworkVpnViewPr
   const [vlanParent, setVlanParent] = useState(
     () => state.interfaces.find((i) => i.nicType === 'ETHERNET' || i.nicType === 'SFP_PLUS')?.linuxName || 'eth0',
   );
+  const [vlanZoneId, setVlanZoneId] = useState('z-lan');
   const [vlanId, setVlanId] = useState('30');
   const [bondName, setBondName] = useState('bond0');
   const [vlanCidr, setVlanCidr] = useState('10.30.0.1/24');
   const [vlanName, setVlanName] = useState('IoT Isolated VLAN');
 
+  // Inline interface IP / MTU editor
+  const [editingIfaceId, setEditingIfaceId] = useState<string | null>(null);
+  const [editIfaceCidr, setEditIfaceCidr] = useState('');
+  const [editIfaceMtu, setEditIfaceMtu] = useState('1500');
+
   // DHCP Scope creation
   const [dhcpName, setDhcpName] = useState('');
-  const [dhcpIface, setDhcpIface] = useState('eth1.20');
+  const [dhcpIface, setDhcpIface] = useState(
+    () =>
+      state.interfaces.find((i) => i.nicType === 'VLAN' && i.ipv4Cidr)?.linuxName ||
+      state.interfaces.find((i) => i.zoneId === 'z-lan' && i.ipv4Cidr)?.linuxName ||
+      state.interfaces.find((i) => i.zoneId === 'z-lan')?.linuxName ||
+      state.interfaces[0]?.linuxName ||
+      '',
+  );
   const [dhcpSubnet, setDhcpSubnet] = useState('10.30.0.0/24');
   const [dhcpStart, setDhcpStart] = useState('10.30.0.50');
   const [dhcpEnd, setDhcpEnd] = useState('10.30.0.200');
@@ -36,6 +81,9 @@ export function NetworkVpnView({ mode, state, onStateUpdated }: NetworkVpnViewPr
   // Static route creation
   const [routeDst, setRouteDst] = useState('10.50.0.0/16');
   const [routeGw, setRouteGw] = useState('192.168.1.254');
+  const [routeIface, setRouteIface] = useState(
+    () => state.interfaces.find((i) => i.zoneId === 'z-wan' && i.adminUp)?.linuxName || state.interfaces[0]?.linuxName || '',
+  );
 
   // Network & Service Objects
   const [objName, setObjName] = useState('');
@@ -67,6 +115,36 @@ export function NetworkVpnView({ mode, state, onStateUpdated }: NetworkVpnViewPr
   const [vpnConfigs, setVpnConfigs] = useState<{ swanctlConf: string; openVpnConf: string; wireguardConf: string } | null>(null);
 
   useEffect(() => {
+    const parentCandidates = state.interfaces.filter(
+      (i) => i.nicType === 'ETHERNET' || i.nicType === 'SFP_PLUS' || i.nicType === 'BOND',
+    );
+    if (parentCandidates.length > 0 && !parentCandidates.some((i) => i.linuxName === vlanParent)) {
+      setVlanParent(parentCandidates[0].linuxName);
+    }
+    if (state.interfaces.length > 0 && !state.interfaces.some((i) => i.linuxName === dhcpIface)) {
+      const preferred =
+        state.interfaces.find((i) => i.nicType === 'VLAN' && i.ipv4Cidr) ||
+        state.interfaces.find((i) => i.zoneId === 'z-lan' && i.ipv4Cidr) ||
+        state.interfaces[0];
+      setDhcpIface(preferred.linuxName);
+      if (preferred.ipv4Cidr) {
+        const defs = deriveDhcpDefaults(preferred.ipv4Cidr);
+        if (defs) {
+          setDhcpSubnet(defs.subnetCidr);
+          setDhcpStart(defs.rangeStart);
+          setDhcpEnd(defs.rangeEnd);
+          setDhcpGw(defs.gateway);
+        }
+      }
+    }
+    if (state.interfaces.length > 0 && !state.interfaces.some((i) => i.linuxName === routeIface)) {
+      setRouteIface(
+        state.interfaces.find((i) => i.zoneId === 'z-wan' && i.adminUp)?.linuxName || state.interfaces[0].linuxName,
+      );
+    }
+  }, [state.interfaces, vlanParent, dhcpIface, routeIface]);
+
+  useEffect(() => {
     if (mode === 'vpn' && vpnTab === 'configs') {
       api
         .getServiceConfigs()
@@ -85,9 +163,16 @@ export function NetworkVpnView({ mode, state, onStateUpdated }: NetworkVpnViewPr
     setBusy(true);
     setFeedback(null);
     try {
-      await fn();
+      const res = (await fn()) as { applianceSync?: ApplianceSyncStatus } | void;
       await onStateUpdated();
-      setFeedback({ type: 'ok', msg: okMsg });
+      const sync = res && typeof res === 'object' ? res.applianceSync : undefined;
+      if (sync && (!sync.success || sync.rolledBack)) {
+        setFeedback({ type: 'err', msg: `Saved to control plane, but Linux OS sync failed: ${sync.message}` });
+      } else if (sync && sync.warnings.length > 0) {
+        setFeedback({ type: 'ok', msg: `${okMsg} (OS notice: ${sync.warnings[0]})` });
+      } else {
+        setFeedback({ type: 'ok', msg: okMsg });
+      }
     } catch (err) {
       setFeedback({ type: 'err', msg: err instanceof Error ? err.message : 'Operation failed' });
     } finally {
@@ -99,12 +184,12 @@ export function NetworkVpnView({ mode, state, onStateUpdated }: NetworkVpnViewPr
     e.preventDefault();
     if (ifMode === 'VLAN') {
       await runAction(
-        () => api.createVlan({ parentInterface: vlanParent, vlanId: Number(vlanId), displayName: vlanName, ipv4Cidr: vlanCidr, zoneId: 'z-lan' }),
+        () => api.createVlan({ parentInterface: vlanParent, vlanId: Number(vlanId), displayName: vlanName, ipv4Cidr: vlanCidr, zoneId: vlanZoneId }),
         `Created 802.1Q interface ${vlanParent}.${vlanId}`,
       );
     } else {
       await runAction(
-        () => api.createBondBridge({ linuxName: bondName, nicType: ifMode, displayName: vlanName, ipv4Cidr: vlanCidr, zoneId: 'z-lan' }),
+        () => api.createBondBridge({ linuxName: bondName, nicType: ifMode, displayName: vlanName, ipv4Cidr: vlanCidr, zoneId: vlanZoneId }),
         `Created ${ifMode} interface ${bondName}`,
       );
     }
@@ -114,7 +199,7 @@ export function NetworkVpnView({ mode, state, onStateUpdated }: NetworkVpnViewPr
     e.preventDefault();
     await runAction(
       async () => {
-        await api.createDhcpScope({
+        const res = await api.createDhcpScope({
           name: dhcpName,
           interfaceName: dhcpIface,
           subnetCidr: dhcpSubnet,
@@ -123,15 +208,16 @@ export function NetworkVpnView({ mode, state, onStateUpdated }: NetworkVpnViewPr
           gateway: dhcpGw,
         });
         setDhcpName('');
+        return res;
       },
-      'Added Kea DHCPv4 scope.',
+      `Added Kea DHCPv4 scope on ${dhcpIface}.`,
     );
   };
 
   const handleAddRoute = async (e: React.FormEvent) => {
     e.preventDefault();
     await runAction(
-      () => api.createRoute({ destinationCidr: routeDst, gateway: routeGw, interfaceName: 'eth1', metric: 25 }),
+      () => api.createRoute({ destinationCidr: routeDst, gateway: routeGw, interfaceName: routeIface, metric: 25 }),
       `Committed static route ${routeDst} via ${routeGw}`,
     );
   };
@@ -650,6 +736,28 @@ export function NetworkVpnView({ mode, state, onStateUpdated }: NetworkVpnViewPr
         </div>
       )}
 
+      {applianceSync && (!applianceSync.success || applianceSync.rolledBack || applianceSync.warnings.length > 0) && (
+        <div
+          className={`px-4 py-2.5 rounded-md border text-xs flex items-start gap-2.5 ${
+            !applianceSync.success || applianceSync.rolledBack
+              ? 'bg-red-950/35 border-red-800/60 text-red-200'
+              : 'bg-amber-950/30 border-amber-800/50 text-amber-200'
+          }`}
+        >
+          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+          <div className="space-y-1">
+            <div className="font-medium">
+              {!applianceSync.success || applianceSync.rolledBack
+                ? `OS Apply Failed${applianceSync.rolledBack ? ' (Rolled Back)' : ''}: ${applianceSync.message}`
+                : `OS Sync Notice: ${applianceSync.message}`}
+            </div>
+            {applianceSync.warnings.length > 0 && (
+              <div className="text-[11px] opacity-90">{applianceSync.warnings.join(' · ')}</div>
+            )}
+          </div>
+        </div>
+      )}
+
       {netTab === 'interfaces' && (
         <div className="space-y-5">
           <div className="grid grid-cols-1 lg:grid-cols-4 gap-4">
@@ -695,6 +803,18 @@ export function NetworkVpnView({ mode, state, onStateUpdated }: NetworkVpnViewPr
                 </div>
               )}
               <div>
+                <label className="block text-xs text-slate-400 mb-1">Security Zone</label>
+                <select
+                  value={vlanZoneId}
+                  onChange={(e) => setVlanZoneId(e.target.value)}
+                  className="w-full px-3 py-1.5 bg-[#070B14] border border-slate-700 rounded text-xs text-white"
+                >
+                  {state.zones.map((z) => (
+                    <option key={z.id} value={z.id}>{z.name}</option>
+                  ))}
+                </select>
+              </div>
+              <div>
                 <label className="block text-xs text-slate-400 mb-1">Display Name</label>
                 <input type="text" required value={vlanName} onChange={(e) => setVlanName(e.target.value)} className="w-full px-3 py-1.5 bg-[#070B14] border border-slate-700 rounded text-xs text-white" />
               </div>
@@ -723,7 +843,11 @@ export function NetworkVpnView({ mode, state, onStateUpdated }: NetworkVpnViewPr
                     try {
                       const res = await api.rescanHardwareNics();
                       await onStateUpdated();
-                      setFeedback({ type: 'ok', msg: res.message });
+                      if (res.applianceSync && (!res.applianceSync.success || res.applianceSync.rolledBack)) {
+                        setFeedback({ type: 'err', msg: `${res.message} OS sync issue: ${res.applianceSync.message}` });
+                      } else {
+                        setFeedback({ type: 'ok', msg: res.message });
+                      }
                     } catch (err) {
                       setFeedback({ type: 'err', msg: err instanceof Error ? err.message : 'Hardware rescan failed' });
                     } finally {
@@ -748,63 +872,125 @@ export function NetworkVpnView({ mode, state, onStateUpdated }: NetworkVpnViewPr
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/70">
-                  {state.interfaces.map((iface) => (
-                    <tr key={iface.id} className={!iface.adminUp ? 'opacity-50' : ''}>
-                      <td className="py-3 px-4">
-                        <div className="font-mono font-semibold text-white">{iface.linuxName}</div>
-                        <div className="text-slate-500">{iface.displayName}</div>
-                      </td>
-                      <td className="py-3 px-4">
-                        <select
-                          value={iface.zoneId}
-                          disabled={busy}
-                          onChange={(e) => runAction(() => api.updateInterface(iface.id, { zoneId: e.target.value }), `Assigned ${iface.linuxName} to new zone`)}
-                          className="px-2 py-1 bg-[#070B14] border border-slate-700 rounded text-xs text-blue-400"
-                        >
-                          {state.zones.map((z) => <option key={z.id} value={z.id}>{z.name}</option>)}
-                        </select>
-                      </td>
-                      <td className="py-3 px-4">
-                        <div className="text-slate-300">{iface.driver}</div>
-                        <div className="font-mono text-slate-500">{iface.macAddress}</div>
-                      </td>
-                      <td className="py-3 px-4 font-mono">
-                        <div className={iface.ipv4Cidr ? 'text-slate-200' : 'text-slate-500'}>
-                          {iface.ipv4Cidr || 'Unassigned'}
-                          {iface.gatewayV4 ? <span className="text-slate-400"> (gw {iface.gatewayV4})</span> : null}
-                        </div>
-                        <div className="text-slate-500 flex items-center gap-1.5">
-                          <span className={iface.linkUp ? 'text-emerald-400' : 'text-slate-500'}>
-                            {iface.linkUp ? 'LINK UP' : 'NO CARRIER'}
-                          </span>
-                          <span>·</span>
-                          <span>{iface.linkSpeedMbps > 0 ? `${iface.linkSpeedMbps}M` : '0M'} · MTU {iface.mtu}</span>
-                        </div>
-                      </td>
-                      <td className="py-3 px-4 text-right whitespace-nowrap">
-                        <div className="inline-flex items-center gap-1.5">
-                          <button
+                  {state.interfaces.map((iface) => {
+                    const isEditing = editingIfaceId === iface.id;
+                    return (
+                      <tr key={iface.id} className={!iface.adminUp ? 'opacity-50' : ''}>
+                        <td className="py-3 px-4">
+                          <div className="font-mono font-semibold text-white">{iface.linuxName}</div>
+                          <div className="text-slate-500">{iface.displayName}</div>
+                        </td>
+                        <td className="py-3 px-4">
+                          <select
+                            value={iface.zoneId}
                             disabled={busy}
-                            onClick={() => runAction(() => api.updateInterface(iface.id, { adminUp: !iface.adminUp }), `${iface.linuxName} set ${!iface.adminUp ? 'UP' : 'DOWN'}`)}
-                            className="px-2.5 py-1 bg-[#070B14] border border-slate-700 hover:border-slate-500 rounded font-mono text-xs inline-flex items-center gap-1"
+                            onChange={(e) => runAction(() => api.updateInterface(iface.id, { zoneId: e.target.value }), `Assigned ${iface.linuxName} to new zone`)}
+                            className="px-2 py-1 bg-[#070B14] border border-slate-700 rounded text-xs text-blue-400"
                           >
-                            <Power className="w-3 h-3" />
-                            <span className={iface.adminUp ? 'text-emerald-400' : 'text-red-400'}>{iface.adminUp ? 'UP' : 'DOWN'}</span>
-                          </button>
-                          {iface.nicType !== 'ETHERNET' && iface.nicType !== 'SFP_PLUS' && (
+                            {state.zones.map((z) => <option key={z.id} value={z.id}>{z.name}</option>)}
+                          </select>
+                        </td>
+                        <td className="py-3 px-4">
+                          <div className="text-slate-300">{iface.driver}</div>
+                          <div className="font-mono text-slate-500">{iface.macAddress}</div>
+                        </td>
+                        <td className="py-3 px-4 font-mono">
+                          {isEditing ? (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <input
+                                type="text"
+                                value={editIfaceCidr}
+                                onChange={(e) => setEditIfaceCidr(e.target.value)}
+                                placeholder="e.g. 10.10.1.1/24"
+                                className="w-36 px-2 py-1 bg-[#070B14] border border-blue-500 rounded text-xs text-white"
+                              />
+                              <input
+                                type="number"
+                                min={576}
+                                max={9000}
+                                value={editIfaceMtu}
+                                onChange={(e) => setEditIfaceMtu(e.target.value)}
+                                className="w-20 px-2 py-1 bg-[#070B14] border border-slate-700 rounded text-xs text-white"
+                              />
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={async () => {
+                                  await runAction(
+                                    () => api.updateInterface(iface.id, { ipv4Cidr: editIfaceCidr.trim(), mtu: Number(editIfaceMtu) || 1500 }),
+                                    `Updated IPv4/MTU on ${iface.linuxName}`,
+                                  );
+                                  setEditingIfaceId(null);
+                                }}
+                                aria-label={`Save ${iface.linuxName}`}
+                                className="p-1 bg-blue-600 hover:bg-blue-500 text-white rounded"
+                              >
+                                <Check className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setEditingIfaceId(null)}
+                                aria-label={`Cancel editing ${iface.linuxName}`}
+                                className="p-1 bg-[#070B14] border border-slate-700 text-slate-400 hover:text-white rounded"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          ) : (
+                            <>
+                              <div className={iface.ipv4Cidr ? 'text-slate-200' : 'text-slate-500'}>
+                                {iface.ipv4Cidr || 'Unassigned'}
+                                {iface.gatewayV4 ? <span className="text-slate-400"> (gw {iface.gatewayV4})</span> : null}
+                              </div>
+                              <div className="text-slate-500 flex items-center gap-1.5">
+                                <span className={iface.linkUp ? 'text-emerald-400' : 'text-slate-500'}>
+                                  {iface.linkUp ? 'LINK UP' : 'NO CARRIER'}
+                                </span>
+                                <span>·</span>
+                                <span>{iface.linkSpeedMbps > 0 ? `${iface.linkSpeedMbps}M` : '0M'} · MTU {iface.mtu}</span>
+                              </div>
+                            </>
+                          )}
+                        </td>
+                        <td className="py-3 px-4 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => {
+                                setEditingIfaceId(iface.id);
+                                setEditIfaceCidr(iface.ipv4Cidr || '');
+                                setEditIfaceMtu(String(iface.mtu || 1500));
+                              }}
+                              title="Configure IPv4 CIDR & MTU"
+                              aria-label={`Edit IP on ${iface.linuxName}`}
+                              className="p-1.5 bg-[#070B14] border border-slate-700 hover:border-blue-500 rounded text-slate-300 hover:text-white"
+                            >
+                              <Edit3 className="w-3.5 h-3.5" />
+                            </button>
                             <button
                               disabled={busy}
-                              onClick={() => runAction(() => api.deleteInterface(iface.id), `Deleted virtual interface ${iface.linuxName}`)}
-                              aria-label={`Delete interface ${iface.linuxName}`}
-                              className="p-1.5 text-slate-500 hover:text-red-400"
+                              onClick={() => runAction(() => api.updateInterface(iface.id, { adminUp: !iface.adminUp }), `${iface.linuxName} set ${!iface.adminUp ? 'UP' : 'DOWN'}`)}
+                              className="px-2.5 py-1 bg-[#070B14] border border-slate-700 hover:border-slate-500 rounded font-mono text-xs inline-flex items-center gap-1"
                             >
-                              <Trash2 className="w-3.5 h-3.5" />
+                              <Power className="w-3 h-3" />
+                              <span className={iface.adminUp ? 'text-emerald-400' : 'text-red-400'}>{iface.adminUp ? 'UP' : 'DOWN'}</span>
                             </button>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
+                            {iface.nicType !== 'ETHERNET' && iface.nicType !== 'SFP_PLUS' && (
+                              <button
+                                disabled={busy}
+                                onClick={() => runAction(() => api.deleteInterface(iface.id), `Deleted virtual interface ${iface.linuxName}`)}
+                                aria-label={`Delete interface ${iface.linuxName}`}
+                                className="p-1.5 text-slate-500 hover:text-red-400"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
               </div>
@@ -983,6 +1169,17 @@ export function NetworkVpnView({ mode, state, onStateUpdated }: NetworkVpnViewPr
             </div>
             <input type="text" required value={routeDst} onChange={(e) => setRouteDst(e.target.value)} placeholder="Destination CIDR" className="w-full px-3 py-2 bg-[#070B14] border border-slate-700 rounded text-xs font-mono text-white" />
             <input type="text" required value={routeGw} onChange={(e) => setRouteGw(e.target.value)} placeholder="Next Hop Gateway" className="w-full px-3 py-2 bg-[#070B14] border border-slate-700 rounded text-xs font-mono text-white" />
+            <select
+              value={routeIface}
+              onChange={(e) => setRouteIface(e.target.value)}
+              className="w-full px-3 py-2 bg-[#070B14] border border-slate-700 rounded text-xs font-mono text-white"
+            >
+              {state.interfaces.map((i) => (
+                <option key={i.id} value={i.linuxName}>
+                  {i.linuxName} ({i.ipv4Cidr || 'Unassigned'})
+                </option>
+              ))}
+            </select>
             <button type="submit" disabled={busy} className="w-full py-2 bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium rounded-md">
               Commit Route
             </button>
@@ -1109,7 +1306,32 @@ export function NetworkVpnView({ mode, state, onStateUpdated }: NetworkVpnViewPr
             <h3 className="text-sm font-semibold text-white">Kea DHCPv4 Server Scopes</h3>
             <form onSubmit={handleAddDhcpScope} className="grid grid-cols-2 sm:grid-cols-3 gap-2">
               <input type="text" required value={dhcpName} onChange={(e) => setDhcpName(e.target.value)} placeholder="Scope Name" className="px-2.5 py-1.5 bg-[#070B14] border border-slate-700 rounded text-xs text-white" />
-              <input type="text" required value={dhcpIface} onChange={(e) => setDhcpIface(e.target.value)} placeholder="Interface" className="px-2.5 py-1.5 bg-[#070B14] border border-slate-700 rounded text-xs font-mono text-white" />
+              <select
+                required
+                value={dhcpIface}
+                onChange={(e) => {
+                  const chosen = e.target.value;
+                  setDhcpIface(chosen);
+                  const matched = state.interfaces.find((i) => i.linuxName === chosen);
+                  if (matched?.ipv4Cidr) {
+                    const defs = deriveDhcpDefaults(matched.ipv4Cidr);
+                    if (defs) {
+                      setDhcpSubnet(defs.subnetCidr);
+                      setDhcpStart(defs.rangeStart);
+                      setDhcpEnd(defs.rangeEnd);
+                      setDhcpGw(defs.gateway);
+                    }
+                  }
+                }}
+                aria-label="DHCP Interface"
+                className="px-2.5 py-1.5 bg-[#070B14] border border-slate-700 rounded text-xs font-mono text-white"
+              >
+                {state.interfaces.map((i) => (
+                  <option key={i.id} value={i.linuxName}>
+                    {i.linuxName} ({i.ipv4Cidr || 'No IP'})
+                  </option>
+                ))}
+              </select>
               <input type="text" required value={dhcpSubnet} onChange={(e) => setDhcpSubnet(e.target.value)} placeholder="Subnet CIDR" className="px-2.5 py-1.5 bg-[#070B14] border border-slate-700 rounded text-xs font-mono text-white" />
               <input type="text" required value={dhcpStart} onChange={(e) => setDhcpStart(e.target.value)} placeholder="Range Start" className="px-2.5 py-1.5 bg-[#070B14] border border-slate-700 rounded text-xs font-mono text-white" />
               <input type="text" required value={dhcpEnd} onChange={(e) => setDhcpEnd(e.target.value)} placeholder="Range End" className="px-2.5 py-1.5 bg-[#070B14] border border-slate-700 rounded text-xs font-mono text-white" />
@@ -1118,6 +1340,9 @@ export function NetworkVpnView({ mode, state, onStateUpdated }: NetworkVpnViewPr
                 <button type="submit" disabled={busy} className="px-3 py-1.5 bg-blue-600 hover:bg-blue-500 text-white text-xs rounded shrink-0">Add</button>
               </div>
             </form>
+            <p className="text-[11px] text-slate-400">
+              Note: Scopes on a VLAN interface (e.g. <span className="font-mono text-slate-300">enp7s0.30</span>) serve 802.1Q tagged frames for that VLAN ID only. For untagged switch/client ports, assign an IPv4 CIDR to the physical NIC under Interfaces &amp; Zones and bind the DHCP scope directly to that NIC.
+            </p>
             <div className="space-y-3">
               {state.dhcpScopes.map((d) => (
                 <div key={d.id} className={`p-3.5 bg-[#070B14] border border-slate-800 rounded-md text-xs ${!d.enabled ? 'opacity-55' : ''}`}>

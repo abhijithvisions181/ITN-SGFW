@@ -222,7 +222,7 @@ export const api = {
       method: 'POST',
     }),
   rescanHardwareNics: () =>
-    apiRequest<{ simulated: boolean; discoveredCount: number; message: string; state: SecureGateState }>(
+    apiRequest<{ simulated: boolean; discoveredCount: number; message: string; state: SecureGateState; applianceSync?: ApplianceSyncStatus }>(
       '/api/v1/network/rescan-hardware',
       { method: 'POST' },
     ),
@@ -316,33 +316,33 @@ export const api = {
   deleteNatRule: (id: string) =>
     apiRequest<{ state: SecureGateState }>(`/api/v1/nat/rules/${id}`, { method: 'DELETE' }),
   createVlan: (payload: Record<string, unknown>) =>
-    apiRequest<{ state: SecureGateState }>('/api/v1/network/vlan', {
+    apiRequest<{ state: SecureGateState; applianceSync?: ApplianceSyncStatus }>('/api/v1/network/vlan', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
   createBondBridge: (payload: Record<string, unknown>) =>
-    apiRequest<{ state: SecureGateState }>('/api/v1/network/bond-bridge', {
+    apiRequest<{ state: SecureGateState; applianceSync?: ApplianceSyncStatus }>('/api/v1/network/bond-bridge', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
   createDhcpScope: (payload: Record<string, unknown>) =>
-    apiRequest<{ state: SecureGateState }>('/api/v1/network/dhcp', {
+    apiRequest<{ state: SecureGateState; applianceSync?: ApplianceSyncStatus }>('/api/v1/network/dhcp', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
   toggleDhcpScope: (id: string) =>
-    apiRequest<{ state: SecureGateState }>(`/api/v1/network/dhcp/${id}`, { method: 'PATCH' }),
+    apiRequest<{ state: SecureGateState; applianceSync?: ApplianceSyncStatus }>(`/api/v1/network/dhcp/${id}`, { method: 'PATCH' }),
   deleteDhcpScope: (id: string) =>
-    apiRequest<{ state: SecureGateState }>(`/api/v1/network/dhcp/${id}`, { method: 'DELETE' }),
+    apiRequest<{ state: SecureGateState; applianceSync?: ApplianceSyncStatus }>(`/api/v1/network/dhcp/${id}`, { method: 'DELETE' }),
   updateInterface: (id: string, payload: Record<string, unknown>) =>
-    apiRequest<{ state: SecureGateState }>(`/api/v1/network/interfaces/${id}`, {
+    apiRequest<{ state: SecureGateState; applianceSync?: ApplianceSyncStatus }>(`/api/v1/network/interfaces/${id}`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
   deleteInterface: (id: string) =>
-    apiRequest<{ state: SecureGateState }>(`/api/v1/network/interfaces/${id}`, { method: 'DELETE' }),
+    apiRequest<{ state: SecureGateState; applianceSync?: ApplianceSyncStatus }>(`/api/v1/network/interfaces/${id}`, { method: 'DELETE' }),
   updateZone: (id: string, payload: { allowDeviceManagement?: boolean; allowSsh?: boolean; allowPing?: boolean }) =>
-    apiRequest<{ state: SecureGateState }>(`/api/v1/network/zones/${id}`, {
+    apiRequest<{ state: SecureGateState; applianceSync?: ApplianceSyncStatus }>(`/api/v1/network/zones/${id}`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
@@ -391,19 +391,19 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   updateDns: (payload: Record<string, unknown>) =>
-    apiRequest<{ state: SecureGateState }>('/api/v1/network/dns', {
+    apiRequest<{ state: SecureGateState; applianceSync?: ApplianceSyncStatus }>('/api/v1/network/dns', {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
   createRoute: (payload: Record<string, unknown>) =>
-    apiRequest<{ state: SecureGateState }>('/api/v1/network/routes', {
+    apiRequest<{ state: SecureGateState; applianceSync?: ApplianceSyncStatus }>('/api/v1/network/routes', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
   toggleRoute: (id: string) =>
-    apiRequest<{ state: SecureGateState }>(`/api/v1/network/routes/${id}/toggle`, { method: 'PATCH' }),
+    apiRequest<{ state: SecureGateState; applianceSync?: ApplianceSyncStatus }>(`/api/v1/network/routes/${id}/toggle`, { method: 'PATCH' }),
   deleteRoute: (id: string) =>
-    apiRequest<{ state: SecureGateState }>(`/api/v1/network/routes/${id}`, { method: 'DELETE' }),
+    apiRequest<{ state: SecureGateState; applianceSync?: ApplianceSyncStatus }>(`/api/v1/network/routes/${id}`, { method: 'DELETE' }),
   getRbacMatrix: () =>
     apiRequest<{ matrix: Array<{ role: AdminRole; scope: string; permissions: string[] }> }>('/api/v1/rbac/matrix'),
   createUser: (payload: { username: string; email: string; role: AdminRole; password: string; displayName?: string; mfaEnabled?: boolean }) =>

@@ -64,11 +64,12 @@ export function compileFrrConfig(state: SecureGateState): string {
 }
 
 export function compileKeaDhcp4Config(state: SecureGateState): string {
-  const enabledScopes = state.dhcpScopes.filter((s) => s.enabled);
+  const enabledScopes = state.dhcpScopes.filter((s) => s.enabled && s.interfaceName.trim());
+  const interfaces = Array.from(new Set(enabledScopes.map((s) => s.interfaceName.trim())));
   const config = {
     Dhcp4: {
       'interfaces-config': {
-        interfaces: enabledScopes.map((s) => s.interfaceName),
+        interfaces,
       },
       'lease-database': {
         type: 'memfile',
@@ -78,13 +79,14 @@ export function compileKeaDhcp4Config(state: SecureGateState): string {
       'valid-lifetime': 86400,
       subnet4: enabledScopes.map((s, idx) => ({
         id: idx + 1,
-        subnet: s.subnetCidr,
-        pools: [{ pool: `${s.rangeStart} - ${s.rangeEnd}` }],
+        interface: s.interfaceName.trim(),
+        subnet: s.subnetCidr.trim(),
+        pools: [{ pool: `${s.rangeStart.trim()} - ${s.rangeEnd.trim()}` }],
         'option-data': [
-          { name: 'routers', data: s.gateway },
-          { name: 'domain-name-servers', data: s.dnsServers },
+          { name: 'routers', data: s.gateway.trim() },
+          { name: 'domain-name-servers', data: (s.dnsServers || s.gateway).trim() },
         ],
-        'valid-lifetime': s.leaseSeconds,
+        'valid-lifetime': s.leaseSeconds || 86400,
       })),
     },
   };
@@ -213,8 +215,10 @@ export function compileSuricataConfig(state: SecureGateState): string {
     lines.push('  mode: accept');
     lines.push('  fail-open: no');
   } else {
+    const fallbackIf = state.interfaces.find((i) => i.adminUp && (i.nicType === 'ETHERNET' || i.nicType === 'SFP_PLUS'));
+    const afIfaces = wanIfaces.length > 0 ? wanIfaces : fallbackIf ? [fallbackIf] : [];
     lines.push('af-packet:');
-    for (const iface of wanIfaces) {
+    for (const iface of afIfaces) {
       lines.push(`  - interface: ${iface.linuxName}`);
       lines.push('    cluster-type: cluster_flow');
       lines.push('    defrag: yes');
@@ -321,27 +325,29 @@ export function compileSquidTlsAppConfig(state: SecureGateState): string {
     '# Note: L7 Application Control & Bandwidth Throttling run in Suricata NFQUEUE + nftables ct mark + tc HTB (not Squid delay_pools).',
     'http_port 3127',
     'http_port 3128 intercept',
-    tls.enabled
-      ? `https_port 3129 intercept ssl-bump cert=/etc/securegate/certs/tls-ca.crt key=/etc/securegate/certs/tls-ca.key generate-host-certificates=on dynamic_cert_mem_cache_size=16MB options=NO_SSLv3,NO_TLSv1,NO_TLSv1_1${tls.minTlsVersion === 'TLS1.3' ? ',NO_TLSv1_2' : ''}`
-      : '# TLS Deep Inspection disabled (transparent HTTP filtering only; HTTPS routed directly via nftables)',
-    'sslcrtd_program /usr/lib/squid/security_file_certgen -s /var/spool/squid/ssl_db -M 16MB',
-    'tls_outgoing_options cafile=/etc/ssl/certs/ca-certificates.crt',
-    tls.failOpenOnUntrusted
-      ? 'sslproxy_cert_error allow all'
-      : 'sslproxy_cert_error deny all',
-    '',
-    '# Certificate-Pinning & Exclusion Splice List',
   ];
 
-  const excluded = tls.excludedDomains.map((d) => sanitizeAclDomain(d.replace(/^\*\./, '.'))).filter(Boolean);
-  if (excluded.length > 0) {
-    lines.push(`acl tls_bypass_domains ssl::server_name ${excluded.join(' ')}`);
-    lines.push('ssl_bump peek step1 all');
-    lines.push('ssl_bump splice tls_bypass_domains');
+  if (tls.enabled) {
+    lines.push(
+      `https_port 3129 intercept ssl-bump cert=/etc/securegate/certs/tls-ca.crt key=/etc/securegate/certs/tls-ca.key generate-host-certificates=on dynamic_cert_mem_cache_size=16MB options=NO_SSLv3,NO_TLSv1,NO_TLSv1_1${tls.minTlsVersion === 'TLS1.3' ? ',NO_TLSv1_2' : ''}`,
+      'sslcrtd_program /usr/lib/squid/security_file_certgen -s /var/spool/squid/ssl_db -M 16MB',
+      'tls_outgoing_options cafile=/etc/ssl/certs/ca-certificates.crt',
+      tls.failOpenOnUntrusted ? 'sslproxy_cert_error allow all' : 'sslproxy_cert_error deny all',
+      '',
+      '# Certificate-Pinning & Exclusion Splice List',
+    );
+    const excluded = tls.excludedDomains.map((d) => sanitizeAclDomain(d.replace(/^\*\./, '.'))).filter(Boolean);
+    if (excluded.length > 0) {
+      lines.push(`acl tls_bypass_domains ssl::server_name ${excluded.join(' ')}`);
+      lines.push('ssl_bump peek step1 all');
+      lines.push('ssl_bump splice tls_bypass_domains');
+    } else {
+      lines.push('ssl_bump peek step1 all');
+    }
+    lines.push('ssl_bump bump all');
   } else {
-    lines.push('ssl_bump peek step1 all');
+    lines.push('# TLS Deep Inspection disabled (transparent HTTP filtering only; HTTPS routed directly via nftables)');
   }
-  lines.push(tls.enabled ? 'ssl_bump bump all' : 'ssl_bump splice all');
   lines.push('');
 
   // Scoped LAN client network ACLs

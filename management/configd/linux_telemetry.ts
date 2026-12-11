@@ -6,7 +6,7 @@ import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import type { NetworkInterface, SecureGateState, SecurityEvent } from '../../engine/types.ts';
+import type { DhcpScope, NetworkInterface, SecureGateState, SecurityEvent } from '../../engine/types.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -140,6 +140,87 @@ export function readLiveSuricataEvents(): SecurityEvent[] | null {
   } catch {
     return null;
   }
+}
+
+function ipv4ToInt(ip: string): number | null {
+  const parts = ip.trim().split('.');
+  if (parts.length !== 4) return null;
+  let num = 0;
+  for (const part of parts) {
+    if (!/^\d+$/.test(part)) return null;
+    const oct = Number(part);
+    if (oct < 0 || oct > 255) return null;
+    num = (num << 8) | oct;
+  }
+  return num >>> 0;
+}
+
+function ipInCidr(ip: string, cidr: string): boolean {
+  const [netIp, prefixStr] = cidr.split('/');
+  const prefix = Number(prefixStr);
+  if (!netIp || !Number.isInteger(prefix) || prefix < 0 || prefix > 32) return false;
+  const ipNum = ipv4ToInt(ip);
+  const netNum = ipv4ToInt(netIp);
+  if (ipNum === null || netNum === null) return false;
+  if (prefix === 0) return true;
+  const mask = (~0 << (32 - prefix)) >>> 0;
+  return (ipNum & mask) === (netNum & mask);
+}
+
+export function parseKeaLeasesCsv(
+  raw: string,
+  scopes: DhcpScope[],
+  nowEpochSec = Math.floor(Date.now() / 1000),
+): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const s of scopes) {
+    counts[s.id] = 0;
+  }
+  const activeIpByScope = new Map<string, Set<string>>();
+  for (const s of scopes) {
+    activeIpByScope.set(s.id, new Set());
+  }
+
+  const lines = raw.split('\n').map((l) => l.trim()).filter(Boolean);
+  for (const line of lines) {
+    if (line.startsWith('address,')) continue;
+    const cols = line.split(',');
+    if (cols.length < 5) continue;
+    const addr = cols[0].trim();
+    const expire = Number(cols[4].trim());
+    const stateCode = cols.length >= 10 ? Number(cols[9].trim()) : 0; // Kea CSV column 9: 0=default/active, 1=declined, 2=expired-reclaimed
+    if (!Number.isFinite(expire)) continue;
+
+    for (const s of scopes) {
+      if (!ipInCidr(addr, s.subnetCidr)) continue;
+      const seen = activeIpByScope.get(s.id)!;
+      if (stateCode === 0 && expire > nowEpochSec) {
+        seen.add(addr);
+      } else {
+        seen.delete(addr);
+      }
+    }
+  }
+
+  for (const s of scopes) {
+    counts[s.id] = activeIpByScope.get(s.id)?.size ?? 0;
+  }
+  return counts;
+}
+
+export function readLiveKeaLeaseCounts(scopes: DhcpScope[]): Record<string, number> | null {
+  const leasePaths = ['/var/lib/kea/kea-leases4.csv', '/var/lib/kea/dhcp4.leases'];
+  for (const p of leasePaths) {
+    if (fs.existsSync(p)) {
+      try {
+        const raw = fs.readFileSync(p, 'utf8');
+        return parseKeaLeasesCsv(raw, scopes);
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
 }
 
 export interface DiscoveredNic {
@@ -333,6 +414,126 @@ export function mapDiscoveredNicsToInterfaces(
     return false;
   });
   return [...physical, ...logical];
+}
+
+export function reconcileStateForHardwareNics(draft: SecureGateState): boolean {
+  let changed = false;
+  const ifaceNames = new Set(draft.interfaces.map((i) => i.linuxName));
+  if (ifaceNames.size === 0) return false;
+
+  const primaryWan =
+    draft.interfaces.find((i) => i.zoneId === 'z-wan' && i.adminUp && i.gatewayV4) ||
+    draft.interfaces.find((i) => i.zoneId === 'z-wan' && i.adminUp) ||
+    draft.interfaces.find((i) => i.gatewayV4);
+  const primaryLan =
+    draft.interfaces.find((i) => i.zoneId === 'z-lan' && i.adminUp && i.nicType !== 'VLAN' && i.ipv4Cidr) ||
+    draft.interfaces.find((i) => i.zoneId === 'z-lan' && i.adminUp && i.nicType !== 'VLAN') ||
+    draft.interfaces.find((i) => i.zoneId === 'z-lan' && i.adminUp && i.ipv4Cidr) ||
+    draft.interfaces.find((i) => i.zoneId === 'z-lan' && i.adminUp);
+
+  // 1. Prune/repair staticRoutes referencing non-existent demo NICs (e.g. eth0)
+  const validRoutes = draft.staticRoutes.filter((r) => ifaceNames.has(r.interfaceName));
+  if (validRoutes.length !== draft.staticRoutes.length) {
+    draft.staticRoutes = validRoutes;
+    changed = true;
+  }
+  if (
+    primaryWan?.gatewayV4 &&
+    !draft.staticRoutes.some((r) => r.destinationCidr === '0.0.0.0/0' && ifaceNames.has(r.interfaceName))
+  ) {
+    draft.staticRoutes.unshift({
+      id: 'rt-wan-default',
+      destinationCidr: '0.0.0.0/0',
+      gateway: primaryWan.gatewayV4,
+      interfaceName: primaryWan.linuxName,
+      metric: 10,
+      routingTable: 'main',
+      enabled: true,
+    });
+    changed = true;
+  }
+
+  // 2. Reconcile Multi-WAN gateways referencing removed demo NICs
+  const validGws = draft.wanGateways.filter((g) => ifaceNames.has(g.interfaceName));
+  if (validGws.length !== draft.wanGateways.length) {
+    draft.wanGateways = validGws;
+    changed = true;
+  }
+  if (draft.wanGateways.length === 0 && primaryWan?.gatewayV4) {
+    draft.wanGateways.push({
+      id: 'gw-1',
+      name: `Primary WAN (${primaryWan.linuxName})`,
+      interfaceName: primaryWan.linuxName,
+      gatewayIp: primaryWan.gatewayV4,
+      role: 'ACTIVE',
+      weight: 3,
+      probeTarget: '1.1.1.1',
+      healthState: primaryWan.linkUp ? 'ONLINE' : 'OFFLINE',
+      latencyMs: 0,
+      packetLossPct: 0,
+    });
+    changed = true;
+  }
+
+  // 3. Reconcile NAT rules referencing removed demo NICs (e.g. eth0 -> enp6s0) & broad LAN->WAN Masquerade
+  const hasDemo192Subnet = draft.interfaces.some((i) => i.ipv4Cidr.startsWith('192.168.1.'));
+  const nextNat = draft.natRules.filter((n) => {
+    if (n.id === 'nat-2' && !ifaceNames.has(n.outboundInterface)) {
+      changed = true;
+      return false;
+    }
+    return true;
+  });
+  for (const nat of nextNat) {
+    if (nat.natType === 'MASQUERADE' && nat.outboundInterface && nat.outboundInterface !== 'Any' && !ifaceNames.has(nat.outboundInterface)) {
+      if (primaryWan) {
+        nat.outboundInterface = primaryWan.linuxName;
+        if (nat.origSrc === '192.168.1.0/24' && !hasDemo192Subnet) {
+          nat.origSrc = 'Any';
+        }
+        changed = true;
+      }
+    }
+  }
+  draft.natRules = nextNat;
+
+  // 4. Reconcile firewall rules if demo 192.168.1.0/24 subnet does not exist on detected hardware
+  if (!hasDemo192Subnet) {
+    for (const rule of draft.firewallRules) {
+      if (rule.id === 'fw-1' && rule.srcNetwork === '192.168.1.0/24') {
+        rule.srcNetwork = 'Any';
+        rule.service = 'Any';
+        changed = true;
+      } else if (rule.id === 'fw-2' && rule.srcNetwork === '192.168.1.0/24') {
+        rule.srcNetwork = 'Any';
+        changed = true;
+      }
+    }
+  }
+
+  // 5. Reconcile QoS policies referencing non-existent demo NICs
+  const validQos = draft.qosPolicies.filter((q) => ifaceNames.has(q.interfaceName));
+  if (validQos.length !== draft.qosPolicies.length) {
+    draft.qosPolicies = validQos;
+    changed = true;
+  }
+
+  // 6. Prune stale DHCP scopes on removed demo NICs (e.g. eth1, eth1.20)
+  const validScopes = draft.dhcpScopes.filter((s) => ifaceNames.has(s.interfaceName));
+  if (validScopes.length !== draft.dhcpScopes.length) {
+    draft.dhcpScopes = validScopes;
+    changed = true;
+  }
+
+  // 7. Reconcile HA heartbeat interface if pointing to non-existent eth3
+  if (draft.ha.heartbeatInterface && !ifaceNames.has(draft.ha.heartbeatInterface)) {
+    draft.ha.mode = 'STANDALONE';
+    draft.ha.state = 'DISABLED';
+    draft.ha.heartbeatInterface = primaryLan?.linuxName || primaryWan?.linuxName || draft.interfaces[0].linuxName;
+    changed = true;
+  }
+
+  return changed;
 }
 
 export async function runAllowlistedHostDiagnostic(

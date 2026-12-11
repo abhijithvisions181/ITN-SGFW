@@ -18,6 +18,13 @@ export interface ApplianceApplyBundle {
   actor: string;
   nft_script: string;
   configs: Record<string, string>;
+  interfaces: Array<{
+    linux_name: string;
+    nic_type: string;
+    ipv4_cidr: string;
+    mtu: number;
+    admin_up: boolean;
+  }>;
   vlans: Array<{
     parent_interface: string;
     vlan_id: number;
@@ -96,6 +103,16 @@ export function buildApplianceApplyBundle(state: SecureGateState, actor = 'syste
   const compiled = compileAllServiceConfigs(state);
   const iproute2Script = compileIproute2Script(state);
 
+  const interfaces = state.interfaces
+    .filter((i) => i.nicType !== 'VLAN' && i.linuxName)
+    .map((i) => ({
+      linux_name: i.linuxName,
+      nic_type: i.nicType,
+      ipv4_cidr: i.ipv4Cidr || '',
+      mtu: i.mtu || 1500,
+      admin_up: i.adminUp,
+    }));
+
   const vlans = state.interfaces
     .filter((i) => i.nicType === 'VLAN' && i.parentInterface && i.vlanId)
     .map((i) => ({
@@ -158,6 +175,7 @@ export function buildApplianceApplyBundle(state: SecureGateState, actor = 'syste
     actor,
     nft_script: nftScript,
     configs,
+    interfaces,
     vlans,
     routes,
     qos: [...baseQos, ...appThrottleQos],
@@ -245,6 +263,7 @@ export async function syncStateToLinuxAppliance(
         actor: bundle.actor,
         nft_script: bundle.nft_script,
         configs: bundle.configs,
+        interfaces: bundle.interfaces,
         vlans: bundle.vlans,
         routes: bundle.routes,
         qos: bundle.qos,
